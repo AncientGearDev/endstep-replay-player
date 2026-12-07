@@ -78,6 +78,35 @@ video{max-width:100%;border-radius:8px}
   <div><button id="save" class="main" hidden type="button">Salva video</button> <a id="dl" hidden>Scarica il video</a></div>
  </div>
 </div>
+<section id="rsec" hidden style="margin-top:16px">
+ <h2 style="font-size:18px">Registra scheda Endstep</h2>
+ <div class="row" style="flex-direction:column;align-items:flex-start">
+  <ol style="margin:0;padding-left:20px;line-height:1.5">
+   <li>Apri il replay su endstep.cc in un&rsquo;altra scheda di Chrome/Edge, mettila a schermo intero della finestra (o massimizza) e scegli la velocit&agrave; 1x/2x/4x.</li>
+   <li>Qui scegli qualit&agrave; e formato.</li>
+   <li>Premi &laquo;Avvia registrazione&raquo; e nel popup scegli la scheda di Endstep (&laquo;Scheda di Chrome&raquo;); spunta l&rsquo;audio se vuoi.</li>
+   <li>Torna sulla scheda Endstep e premi play.</li>
+   <li>A fine replay torna qui e premi &laquo;Ferma e salva&raquo; (oppure usa &laquo;Interrompi condivisione&raquo; del browser).</li>
+  </ol>
+  <small style="color:var(--muted)">La registrazione avviene in tempo reale (a 4x un replay di 27 min dura ~7 min). WebM pu&ograve; essere convertito, ma va bene per YouTube/Telegram.</small>
+ </div>
+ <div class="row">
+  <label>Risoluzione <select id="rsres"><option value="1920x1080" selected>1080p</option><option value="2560x1440">1440p</option><option value="3840x2160">4K</option><option value="0x0">Come lo schermo</option></select></label>
+  <label>FPS <select id="rsfps"><option>30</option><option>60</option></select></label>
+  <label>Qualit&agrave; <select id="rsq"><option value="8">8 Mbps</option><option value="16" selected>16 Mbps</option><option value="30">30 Mbps</option><option value="50">50 Mbps</option></select></label>
+  <span>Formato: <b id="rsfmt"></b></span>
+ </div>
+ <div class="row">
+  <button id="rsgo" class="main" type="button">Avvia registrazione</button>
+  <button id="rsstop" type="button" disabled>Ferma e salva</button>
+  <span id="rsmsg" style="color:var(--muted)"></span>
+ </div>
+ <div class="row" id="rsout" hidden style="flex-direction:column;align-items:flex-start">
+  <video id="rsprev" muted autoplay playsinline style="max-width:240px" hidden></video>
+  <video id="rsvid" controls playsinline style="max-width:100%"></video>
+  <div><button id="rssave" class="main" hidden type="button">Salva video</button> <a id="rsdl" hidden></a></div>
+ </div>
+</section>
 </main>
 <script>
 "use strict";
@@ -1039,6 +1068,47 @@ $("go").onclick=async()=>{
   SC=1;cv.width=W;cv.height=H;IMG.on=$("useimg").checked&&IMG.avail;
   p.hidden=true;$("go").disabled=false;show(pos);
 };
+
+// ---------- Registra scheda Endstep (solo desktop) ----------
+(()=>{
+  const mobile=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||matchMedia("(pointer:coarse)").matches&&!navigator.mediaDevices?.getDisplayMedia;
+  if(!navigator.mediaDevices?.getDisplayMedia||/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||mobile)return;
+  const sec=$("rsec");sec.hidden=false;
+  const mimes=[["video/mp4;codecs=avc1","mp4","MP4 (H.264)"],["video/webm;codecs=vp9,opus","webm","WebM (VP9)"],["video/webm","webm","WebM"]];
+  const pick=mimes.find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m[0]))||mimes[2];
+  $("rsfmt").textContent=pick[2];
+  let rec,stream,parts,size,t0,timer;
+  const msg=t=>$("rsmsg").textContent=t,mb=()=>(size/1048576).toFixed(1);
+  const tick=()=>{const s=Math.floor((performance.now()-t0)/1000);msg(`Registro... ${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")} - ${mb()} MB`);};
+  $("rsgo").onclick=async()=>{
+    const [w,h]=$("rsres").value.split("x").map(Number),fps=+$("rsfps").value;
+    const video={frameRate:{ideal:fps},displaySurface:"browser"};if(w){video.width={ideal:w};video.height={ideal:h};}
+    try{
+      try{stream=await navigator.mediaDevices.getDisplayMedia({video,audio:true,preferCurrentTab:false,selfBrowserSurface:"exclude",surfaceSwitching:"include",systemAudio:"exclude"});}
+      catch(e){if(e&&e.name==="NotAllowedError")throw e;stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});}
+      parts=[];size=0;
+      rec=new MediaRecorder(stream,{mimeType:pick[0],videoBitsPerSecond:+$("rsq").value*1e6});
+      rec.ondataavailable=e=>{if(e.data.size){parts.push(e.data);size+=e.data.size;}};
+      rec.onstop=finish;
+      stream.getVideoTracks()[0].addEventListener("ended",()=>rec&&rec.state!=="inactive"&&rec.stop());
+      $("rsprev").srcObject=stream;$("rsprev").hidden=false;$("rsout").hidden=false;$("rsvid").hidden=true;$("rssave").hidden=$("rsdl").hidden=true;
+      rec.start(1000);t0=performance.now();timer=setInterval(tick,500);tick();
+      $("rsgo").disabled=true;$("rsstop").disabled=false;
+    }catch(e){msg("Registrazione non avviata: "+(e&&e.message||e));}
+  };
+  $("rsstop").onclick=()=>rec&&rec.state!=="inactive"&&rec.stop();
+  async function finish(){
+    clearInterval(timer);stream.getTracks().forEach(t=>t.stop());$("rsprev").srcObject=null;$("rsprev").hidden=true;
+    $("rsgo").disabled=false;$("rsstop").disabled=true;
+    const blob=new Blob(parts,{type:pick[0].split(";")[0]});window.ES&&(ES.lastRec=blob);
+    const d=new Date(),p=n=>String(n).padStart(2,"0"),name=`endstep-registrazione-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.${pick[1]}`;
+    const url=URL.createObjectURL(blob);$("rsvid").src=url;$("rsvid").hidden=false;
+    const dl=await getDownloads(),sv=$("rssave"),a=$("rsdl");
+    sv.hidden=!dl;a.hidden=!!dl;a.href=url;a.download=name;a.textContent=`Scarica ${name} (${(blob.size/1048576).toFixed(1)} MB)`;
+    sv.onclick=async()=>{try{await dl.save({filename:name,data:blob});msg("Video salvato.");}catch(e){msg("Salvataggio non riuscito: "+(e&&e.message||e));}};
+    msg(`Fatto: ${(blob.size/1048576).toFixed(1)} MB`);
+  }
+})();
 
 // ---------- API per automazione ----------
 window.ES={load:async x=>{const r=await load(x);S.opts={compress:$("comp").checked,gap:+$("gap").value,speed:+$("spd").value};buildTimeline();show(0);$("dur").textContent=fmt(S.total);return r;},
