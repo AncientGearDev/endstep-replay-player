@@ -73,6 +73,7 @@ video{max-width:100%;border-radius:8px}
   <label>Formato <select id="fmt"><option value="mp4" selected>MP4 (H.264)</option><option value="webm">WebM (VP9)</option></select></label>
   <small id="fmthint" style="flex-basis:100%;color:var(--muted)"></small>
   <label title="Durante la creazione disegna su un canvas nascosto e l'anteprima resta ferma fino alla fine: piu' veloce"><input type="checkbox" id="fast" checked> Velocit&agrave; massima</label>
+  <label title="Predefinito: se il dispositivo ha encoder hardware E software (H.264), li usa insieme nello stesso file per andare più veloce; il file è standard ma usa parametri video in-band (avc3). Se lo attivi si usa un solo tipo di encoder."><input type="checkbox" id="compat"> Massima compatibilità del file (niente mix hardware+software, un po' più lento)</label>
   <span>Durata video: <span id="dur">-</span></span>
  </div>
  <div class="row">
@@ -1412,6 +1413,23 @@ async function encodePipe(pc,fps,prog,K){
 // Il codice di disegno e' lo stesso del main thread (script #rcode), caricato anche nel worker. Il worker rifa' il parsing del replay dal testo.
 const RWSRC=`let enc=null,qo={},fps=30,first=true,dbg={},cntF=0,queue=[],busy=false,stR=0,stW=0,stN=0;
 const post=(o,t)=>postMessage(o,t||[]);
+let annex=false;const AX={sps:null,pps:null};
+const h2=v=>(v<16?"0":"")+v.toString(16);
+// Annex-B -> NAL con prefisso di lunghezza (4 byte); SPS/PPS restano nel flusso (anche se l'encoder li omette li reinserisce a ogni keyframe)
+function toAvcc(u){const n=u.length,nl=[];let i=0,st=-1;
+ while(i+2<n){if(u[i]===0&&u[i+1]===0&&u[i+2]===1){if(st>=0)nl.push([st,i]);st=i+3;i+=3;}else i++;}
+ if(st>=0)nl.push([st,n]);
+ if(!nl.length)throw new Error("flusso annexb non riconosciuto");
+ const parts=[];let key=false,hasP=false,tot=0;
+ for(let [a,b] of nl){while(b>a&&u[b-1]===0)b--;if(b<=a)continue;const t=u[a]&31;if(t===9)continue;
+  if(t===7){AX.sps=u.slice(a,b);hasP=true;}else if(t===8){AX.pps=u.slice(a,b);hasP=true;}else if(t===5)key=true;
+  parts.push([a,b]);tot+=4+b-a;}
+ const pre=key&&!hasP&&AX.sps&&AX.pps?[AX.sps,AX.pps]:[];for(const x of pre)tot+=4+x.length;
+ const o=new Uint8Array(tot);let q=0;const w=(src,a,b)=>{const l=b-a;o[q]=l>>>24;o[q+1]=(l>>>16)&255;o[q+2]=(l>>>8)&255;o[q+3]=l&255;o.set(src.subarray(a,b),q+4);q+=4+l;};
+ for(const x of pre)w(x,0,x.length);for(const [a,b] of parts)w(u,a,b);
+ return o.buffer;}
+function mkAvcC(s,p){const f=s[1],hi=[100,110,122,244,44,83,86,118,128,138,139,134,135].indexOf(f)>=0;
+ const a=[1,s[1],s[2],s[3],255,225,s.length>>8,s.length&255,...s,1,p.length>>8,p.length&255,...p];if(hi)a.push(253,248,248,0);return new Uint8Array(a).buffer;}
 const perr=x=>post({t:"err",msg:String(x&&x.message||x)});
 async function run(){busy=true;
  try{while(queue.length){const m=queue.shift();invalidate();
@@ -1421,7 +1439,7 @@ async function run(){busy=true;
    if(dbg.delay){while(performance.now()-q<dbg.delay);}
    renderAt(i*1000/fps);
    const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
-   enc.encode(vf,{keyFrame:i===m.a,...qo});vf.close();stR+=performance.now()-q;stN++;
+   enc.encode(vf,{keyFrame:i===m.a,...qo});vf.close();stR+=performance.now()-q;stN++;if(stN>=12){post({t:"st",r:stR,w:stW,n:stN});stR=stW=stN=0;}
    if(enc.encodeQueueSize>8){const w0=performance.now();await new Promise(r=>{const f=()=>{if(enc.encodeQueueSize<=4){enc.removeEventListener("dequeue",f);r();}};enc.addEventListener("dequeue",f);setTimeout(()=>{enc.removeEventListener("dequeue",f);r();},50);});stW+=performance.now()-w0;}
   }
   post({t:"st",r:stR,w:stW,n:stN});stR=stW=stN=0;}}
@@ -1436,16 +1454,21 @@ onmessage=e=>{const m=e.data;
   const oc=new OffscreenCanvas(m.w,m.h);OUT={cv:oc,ctx:oc.getContext("2d",{alpha:false})};mainCtx=ctx=OUT.ctx;
   let probe=null;
   if(m.probe){probe=[];for(const ms of m.probe){invalidate();renderAt(ms);probe.push(OUT.ctx.getImageData(0,0,m.w,m.h).data.buffer);}invalidate();}
-  enc=new VideoEncoder({output:(c,md)=>{const d=new ArrayBuffer(c.byteLength);c.copyTo(d);const o={t:"c",type:c.type,ts:c.timestamp,dur:c.duration,data:d};
-   if(first){first=false;const dc=md&&md.decoderConfig;if(dc){o.dc={codec:dc.codec,codedWidth:dc.codedWidth,codedHeight:dc.codedHeight};if(dc.description){const b=dc.description,u=ArrayBuffer.isView(b)?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):new Uint8Array(b);o.dc.description=u.slice().buffer;}}}
-   post(o,o.dc&&o.dc.description?[d,o.dc.description]:[d]);},error:perr});
+  annex=!!(m.cfg.avc&&m.cfg.avc.format==="annexb");
+  enc=new VideoEncoder({output:(c,md)=>{try{let d;if(annex){const u=new Uint8Array(c.byteLength);c.copyTo(u);d=toAvcc(u);}else{d=new ArrayBuffer(c.byteLength);c.copyTo(d);}
+   const o={t:"c",type:c.type,ts:c.timestamp,dur:c.duration,data:d};
+   if(first){first=false;
+    if(annex){if(!AX.sps||!AX.pps)throw new Error("SPS/PPS assenti nel primo blocco");const s=AX.sps;o.dc={codec:"avc1."+h2(s[1])+h2(s[2])+h2(s[3]),codedWidth:m.w,codedHeight:m.h,description:mkAvcC(s,AX.pps)};}
+    else{const dc=md&&md.decoderConfig;if(dc){o.dc={codec:dc.codec,codedWidth:dc.codedWidth,codedHeight:dc.codedHeight};if(dc.description){const b=dc.description,u=ArrayBuffer.isView(b)?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):new Uint8Array(b);o.dc.description=u.slice().buffer;}}}}
+   post(o,o.dc&&o.dc.description?[d,o.dc.description]:[d]);}catch(x){perr(x);}},error:perr});
   enc.configure(m.cfg);
   post({t:"ready",probe},probe||[]);}
  else if(m.t==="chunk"){queue.push(m);if(!busy)run();}
  }catch(x){perr(x);}};`;
 const psnrOf=(a,b)=>{let se=0;const A=new Uint8Array(a),B=new Uint8Array(b),n=A.length;for(let i=0;i<n;i+=4){const r=A[i]-B[i],g=A[i+1]-B[i+1],bl=A[i+2]-B[i+2];se+=r*r+g*g+bl*bl;}
   return se===0?Infinity:10*Math.log10(255*255/(se/(n/4*3)));};
-// pool adattivo di worker completi: parte con 2, ne aggiunge uno alla volta finche' il throughput totale cresce >8% (misura ~3 s), toglie chi non da' guadagno.
+// pool adattivo di worker completi. Modalita' ibrida (H.264, predefinita): encoder hardware E software nello stesso file, i blocchi di 2 s sono scambiabili
+// (SPS/PPS in-band a ogni keyframe, voce 'avc3'). Si aggiungono worker finche' il throughput sale (>=2.5% su ~3 s) e ci si ferma a saturazione.
 async function encodeRW(pc,fps,prog){
   if(!window.Worker||!window.OffscreenCanvas||!window.VideoFrame||!window.createImageBitmap)throw new Error("disegno nei worker non disponibile");
   await loadScript(LIB[pc.kind]);
@@ -1456,43 +1479,61 @@ async function encodeRW(pc,fps,prog){
     imgBytes+=im.width*im.height*4+(imb?imb.width*imb.height*4:0);imgs.push([k,{im,imb,p:e.p,t:e.t,sk:e.sk,nk:e.nk}]);}
   // memoria: stima per worker = immagini + replay + cache facce + frame; budget ~35% della RAM dichiarata
   const est=imgBytes*2.4+S.rawText.length*6+8e7+pc.w*pc.h*4*4,budget=(navigator.deviceMemory||4)*0.35e9;
-  let cap=Math.max(1,Math.min(hc,8,nC,Math.floor(budget/est))),cap0=cap;
+  const capMem=Math.max(1,Math.floor(budget/est)),capCore=Math.max(1,Math.min(12,hc*2));
+  const capTot=Math.max(1,Math.min(capCore,capMem,nC));
+  const gcfg=pc.hw?{hw:pc,sw:pc.alt}:{sw:pc,hw:pc.alt},refs={};let G=pc.hw?"hw":"sw",race=null;
+  // ibrido: serve H.264 in MP4 con hardware e software disponibili, stessa modalita' di qualita', e formato annexb accettato da entrambi
+  let hybrid=false;
+  if(!$("compat").checked&&!(window.ES&&ES.expHybrid===false)&&pc.kind==="mp4"&&pc.mc==="avc"&&gcfg.hw&&gcfg.sw&&gcfg.hw.mode===gcfg.sw.mode&&nC>=4){
+    try{const ax=g=>{const c={...gcfg[g].cfg,avc:{format:"annexb"}};if(g==="hw"&&gcfg.hw.fake&&ES.expFake.hwCodec)c.codec=ES.expFake.hwCodec;return c;};
+      const [a,b]=await Promise.all([VideoEncoder.isConfigSupported(ax("hw")),VideoEncoder.isConfigSupported(ax("sw"))]);
+      if(a.supported&&b.supported){hybrid=true;for(const g of ["hw","sw"])gcfg[g]={...gcfg[g],cfg:ax(g)};}}catch(e){}
+  }
+  const capG=hybrid?{hw:Math.min(4,capTot),sw:Math.min(hc,capTot)}:{hw:Math.min(4,capTot),sw:Math.min(Math.max(hc,1),capTot)};
+  if(!hybrid)capG[G]=Math.min(capG[G],capTot);
   const chunks=[];for(let c=0;c<nC;c++)chunks.push({c,a:c*GS,b:Math.min(n,(c+1)*GS),out:[],got:0,bytes:0,done:false,w:null});
   const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
   const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
   const url=URL.createObjectURL(new Blob([document.getElementById("rcode").textContent,"\n",RWSRC],{type:"text/javascript"}));
-  const pool=[],redo=[],hist={path:[],notes:[],max:0},smp=[],ST={r:0,w:0,n:0};
-  let nextNew=0,nextMux=0,firstC=true,seq=0,err=null,wake=null,rcv=0,lost=0,bytes=0,nch=0,probe=null,blockedUntil=0,backoff=20000,lastChange=0,lastS=0,lastY=0,vtxt="",raceTxt="",settled=true,newGen=-1,genC=0;
-  // gara hardware/software: tutti i blocchi di un file devono avere la stessa configurazione, quindi si misura prima e poi si sceglie
-  const gcfg=pc.hw?{hw:pc,sw:pc.alt}:{sw:pc,hw:pc.alt},refs={};let G=pc.hw?"hw":"sw",race=null;
-  const nhw=Math.min(2,cap),nsw=Math.max(1,Math.min(cap,hc-1,6));
-  if(gcfg.hw&&gcfg.sw&&nC>=8&&!(window.ES&&ES.expRace===false))race={g:"hw",gen:0,t0:performance.now(),tAll:0,res:{},lastWhy:""};
+  const pool=[],redo=[],hist={path:[],notes:[],max:0},smp=[],ST={r:0,w:0,n:0},byG={hw:0,sw:0};
+  let nextNew=0,nextMux=0,firstC=true,seq=0,err=null,wake=null,rcv=0,lost=0,bytes=0,nch=0,probe=null,lastChange=0,lastS=0,lastY=0,vtxt="",raceTxt="",settled=true,newGen=-1,genC=0;
+  let stopped=false,stopWhy="",baseFr=0,mainBusy=0,lagMax=0,mainBottle=false;const stall={hw:false,sw:false};
+  const nhw=Math.min(2,capG.hw),nsw=Math.max(1,Math.min(capG.sw,hc-1,6));
+  if(!hybrid&&gcfg.hw&&gcfg.sw&&nC>=8&&!(window.ES&&ES.expRace===false))race={g:"hw",gen:0,t0:performance.now(),tAll:0,res:{},lastWhy:""};
   const dbg=window.ES&&ES.expRWdbg||{};
   const wk=()=>{if(wake){const f=wake;wake=null;f();}};
   const waitMsg=()=>new Promise(r=>{wake=r;setTimeout(wk,100);});
   const t0=performance.now();
   const alive=()=>pool.filter(s=>s.st!=="dead"),act=()=>pool.filter(s=>s.st==="on").length;
+  const cnt=g=>pool.filter(s=>s.g===g&&s.st!=="dead"&&s.st!=="ret").length;
   const note=t=>{hist.notes.push(t);if(hist.notes.length>6)hist.notes.shift();};
   const rate=from=>{const c=smp[smp.length-1];if(!c)return null;const s=smp.find(x=>x.t>=from);if(!s||c.t-s.t<500)return null;return{fps:(c.n-s.n)/(c.t-s.t)*1000};};
+  const frT=from=>{const c=smp[smp.length-1],s=smp.find(x=>x.t>=from);if(!c||!s||c.sn-s.sn<30)return 0;return (c.r+c.w-s.r-s.w)/(c.sn-s.sn);}; // ms per fotogramma nei worker (disegno+codifica+attesa)
+  // ritardo del ciclo eventi del main thread (timer da 25 ms): se cresce il main thread e' saturo
+  const lagW=[];let lagLast=performance.now();
+  const lagTimer=setInterval(()=>{const t=performance.now();if(!document.hidden)lagW.push({t,l:Math.max(0,t-lagLast-25)});lagLast=t;while(lagW.length>400)lagW.shift();},25);
+  const lagP90=from=>{const a=lagW.filter(x=>x.t>=from).map(x=>x.l).sort((x,y)=>x-y);if(a.length<20)return 0;return a[Math.floor(a.length*0.9)];};
   const drop=(sg,why)=>{
     if(sg.st==="dead")return;sg.st="dead";try{sg.w.terminate();}catch(e){}
     for(const ch of sg.pend){lost+=ch.got;ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);}sg.pend.clear();if(sg.res){sg.res(false);sg.res=null;}
-    if(why){note(`worker ${sg.id+1} errore: ${why}`);cap=Math.min(cap,Math.max(1,act()));lastChange=performance.now();
-      if(probe&&probe.sg===sg){probe=null;blockedUntil=performance.now()+backoff;}
+    if(why){note(`worker ${sg.id+1} (${sg.g}) errore: ${why}`);capG[sg.g]=hybrid?cnt(sg.g):Math.max(1,Math.min(capG[sg.g],act()));stall[sg.g]=true;lastChange=performance.now();
+      probe=null; // un errore altera la misura del throughput: la prova in corso non e' piu' valida
       if(!alive().length){if(race&&race.g==="hw")race.lastWhy=why;else err=err||new Error(why);}}
     wk();};
   const resetCh=ch=>{lost+=ch.got;ch.done=false;ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);};
-  const pump=()=>{if(race||!settled)return;const ref=refs[G];while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
+  const pump=()=>{if(race||!settled)return;const ref=refs[hybrid?"h":G];while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
     for(const c of ch.out){muxer.addVideoChunk(new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data}),firstC?{decoderConfig:ref||undefined}:undefined);firstC=false;}
-    bytes+=ch.bytes;nch+=ch.out.length;ch.out=null;nextMux++;}};
+    bytes+=ch.bytes;nch+=ch.out.length;byG[ch.g]=(byG[ch.g]||0)+1;ch.out=null;nextMux++;}};
   const pms=[Math.min(1200,S.total-1),S.total*0.4,S.total*0.7,Math.max(0,S.total-1500)];
+  let vdone=false;
   const spawn=(isFirst,g,gen)=>{g=g||G;
-    const sg={id:seq++,g,pc:gcfg[g],gen:gen===undefined?genC:gen,w:null,st:"start",pend:new Set(),t0:performance.now(),tReady:0,res:null};
-    try{sg.w=new Worker(url);}catch(e){note("creazione worker fallita");cap=Math.min(cap,Math.max(1,act()));sg.st="dead";pool.push(sg);return sg;}
+    const sg={id:seq++,g,pc:gcfg[g],gen:gen===undefined?genC:gen,w:null,st:"start",pend:new Set(),t0:performance.now(),tReady:0,res:null,probing:false};
+    sg.probing=!vdone&&!pool.some(s=>s.probing&&s.st!=="dead");
+    try{sg.w=new Worker(url);}catch(e){note("creazione worker fallita");capG[g]=Math.max(hybrid?0:1,cnt(g));stall[g]=true;sg.st="dead";pool.push(sg);return sg;}
     sg.ready=new Promise(r=>{sg.res=r;});
     sg.w.onerror=e=>drop(sg,"worker: "+(e.message||"errore"));
     sg.w.onmessageerror=()=>drop(sg,"messaggio non leggibile");
-    sg.w.onmessage=ev=>{const m=ev.data;if(sg.st==="dead")return;
+    const onm=ev=>{const m=ev.data;if(sg.st==="dead")return;
       if(m.t==="ready"){
         if(m.probe){ // verifica: il disegno del worker deve coincidere con quello del main thread
           let worst=Infinity;
@@ -1502,12 +1543,14 @@ async function encodeRW(pc,fps,prog){
         vdone=true;if(sg.st==="start")sg.st="on";sg.tReady=performance.now();if(sg.res){sg.res(true);sg.res=null;}wk();}
       else if(m.t==="st"){ST.r+=m.r;ST.w+=m.w;ST.n+=m.n;}
       else if(m.t==="c"){
-        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null,R0=refs[sg.g];
+        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;
+          if(hybrid){if(!refs.h)refs.h={...m.dc,description:d};} // ibrido: ogni encoder ha i suoi SPS/PPS in-band, il primo fa da descrizione
+          else{const R0=refs[sg.g];
           if(!R0)refs[sg.g]={...m.dc,description:d};
           else if(!sameBytes(R0.description,d)){
             if(!settled&&sg.gen===newGen){for(const c2 of chunks)if(c2.done&&c2.g===sg.g&&c2.gen!==sg.gen&&c2.c>=nextMux)resetCh(c2);refs[sg.g]={...m.dc,description:d};note("avcC diverso: scarto i blocchi della gara");}
             else{drop(sg,"avcC diverso dal primo encoder");return;}}
-          if(!settled&&sg.gen===newGen){settled=true;pump();}}
+          if(!settled&&sg.gen===newGen){settled=true;pump();}}}
         const ci=Math.floor(Math.round(m.ts*fps/1e6)/GS),ch=chunks[ci];if(!ch||ch.done||ch.w!==sg)return;
         ch.out.push(m);ch.bytes+=m.data.byteLength;ch.got++;rcv++;
         if(ch.got===ch.b-ch.a){
@@ -1515,22 +1558,23 @@ async function encodeRW(pc,fps,prog){
           ch.done=true;sg.pend.delete(ch);pump();}
         wk();}
       else if(m.t==="err")drop(sg,"worker: "+m.msg);};
+    sg.w.onmessage=ev=>{const q=performance.now();try{onm(ev);}finally{mainBusy+=performance.now()-q;}};
     pool.push(sg);hist.path.push(act()+alive().filter(s=>s.st==="start").length);hist.max=Math.max(hist.max,hist.path[hist.path.length-1]);
-    try{sg.w.postMessage({t:"init",text:S.rawText,opts:S.opts,showLog:S.showLog,SC,w:pc.w,h:pc.h,fps,on:IMG.on,imgs,cfg:sg.pc.cfg,qopt:sg.pc.qopt,probe:isFirst?pms:null,dbg:{...dbg,idx:sg.id,delay:(dbg.delay||0)+(sg.pc.dbgDelay||0)}});}
+    try{sg.w.postMessage({t:"init",text:S.rawText,opts:S.opts,showLog:S.showLog,SC,w:pc.w,h:pc.h,fps,on:IMG.on,imgs,cfg:sg.pc.cfg,qopt:sg.pc.qopt,probe:sg.probing?pms:null,dbg:{...dbg,idx:sg.id,delay:(dbg.delay||0)+(sg.pc.dbgDelay||0)}});}
     catch(e){drop(sg,"invio dati al worker: "+(e&&e.message||e));}
     return sg;};
   const take=()=>{if(redo.length){redo.sort((x,y)=>x-y);return chunks[redo.shift()];}
     if(nextNew<nC&&nextNew<nextMux+LOOK)return chunks[nextNew++];return null;};
-  const modeTxt=()=>race?`gara hardware/software in corso: provo ${race.g=="hw"?"hardware":"software"} con ${act()} worker`:`worker completi ${act()} (disegno+codifica), ${pc.hw?"hardware":"software"}`;
+  const comp=()=>hybrid?`${cnt("hw")} hw + ${cnt("sw")} sw`:`${cnt(G)} ${G}`;
+  const modeTxt=()=>race?`gara hardware/software in corso: provo ${race.g=="hw"?"hardware":"software"} con ${act()} worker`:hybrid?`worker completi ${act()} (${comp()}), ibrido hardware+software (SPS/PPS in-band, avc3)`:`worker completi ${act()} (disegno+codifica), ${pc.hw?"hardware":"software"}, config unica`;
   const histTxt=()=>hist.path.join("→")+(hist.notes.length?" ("+hist.notes.join(", ")+")":"");
   const diag=fin=>{const el=(performance.now()-t0)/1000,fo=(rcv-lost)/el,r=rate(performance.now()-2500),thr=r?r.fps:fo;
-    const wf=ST.r+ST.w>0?ST.w/(ST.r+ST.w):0,sat=!race&&G==="hw"&&wf>0.5&&hc>act()+1&&gcfg.sw?" · nota: encoder hardware saturo con core liberi (hardware e software non si possono mescolare nello stesso file)":"";
-    $("diag").textContent=(raceTxt?raceTxt+" · ":"")+`${modeTxt()} (max provati ${hist.max}, tetto ${cap0}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno+copia ${(ST.r/Math.max(1,ST.n)).toFixed(1)} ms/fotogramma nei worker, attesa encoder ${(ST.r+ST.w>0?ST.w/(ST.r+ST.w)*100:0).toFixed(0)}% · ${vtxt}${sat}`;};
-  let vdone=false;
+    const busyP=mainBusy/(el*1000)*100,why=stopWhy||(race?"":probe?"sto provando un worker in più":"in valutazione");
+    $("diag").textContent=(raceTxt?raceTxt+" · ":"")+`${modeTxt()} (max provati ${hist.max}, tetti hw ${capG.hw}/sw ${capG.sw}/tot ${capTot}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno+copia ${(ST.r/Math.max(1,ST.n)).toFixed(1)} ms/fotogramma nei worker, attesa encoder ${(ST.r+ST.w>0?ST.w/(ST.r+ST.w)*100:0).toFixed(0)}% · main thread occupato ${busyP.toFixed(0)}%${mainBottle||busyP>70?" (collo di bottiglia!)":""}, ritardo ciclo eventi max ${lagMax.toFixed(0)} ms · scalatura: ${why} · blocchi hw ${byG.hw}/sw ${byG.sw} · ${vtxt}`;};
   const raceStep=now=>{
     const R=race,ws=pool.filter(s=>s.g===R.g&&s.gen===R.gen),live=ws.filter(s=>s.st!=="dead");
     const fin=v=>{R.res[R.g]=v;for(const sg of live)drop(sg);
-      if(R.g==="hw"){if(!v){cap=cap0;}R.g="sw";R.gen=++genC;R.tAll=0;R.t0=now;for(let k=0;k<nsw;k++)spawn(!vdone&&k===0,"sw",R.gen);}
+      if(R.g==="hw"){R.g="sw";R.gen=++genC;R.tAll=0;R.t0=now;for(let k=0;k<nsw;k++)spawn(false,"sw",R.gen);}
       else decide(now);};
     if(!R.tAll){if(live.length&&live.every(s=>s.st==="on"))R.tAll=now;else if(!live.length||now-R.t0>45000)fin(0);return;}
     if(!live.length){fin(0);return;}
@@ -1542,32 +1586,46 @@ async function encodeRW(pc,fps,prog){
     raceTxt=`gara: hardware ${h.toFixed(1)} fps vs software ${sw.toFixed(1)} fps → scelto ${win==="hw"?"hardware":"software"}`;
     for(const ch of chunks)if(ch.done&&ch.g!==win&&ch.c>=nextMux)resetCh(ch);
     for(const sg of pool)if(sg.g!==win&&sg.st!=="dead")drop(sg);
-    G=win;pc=gcfg[win];race=null;
+    G=win;pc=gcfg[win];race=null;stall.hw=stall.sw=false;
     if(!pool.some(s=>s.g===win&&s.st!=="dead")){newGen=++genC;settled=!refs[win];for(let k=0;k<(win==="hw"?nhw:nsw);k++)spawn(false,win,newGen);}
-    hist.path=[alive().length];hist.max=hist.path[0];hist.notes=[];lastChange=now;blockedUntil=0;backoff=20000;pump();wk();};
+    hist.path=[alive().length];hist.max=hist.path[0];hist.notes=[];lastChange=now;smp.length=0;baseFr=0;lost+=0;wk();pump();};
+  const nextGroup=()=>{if(cnt("hw")+cnt("sw")>=capTot)return null;
+    const pref=hybrid?(cnt("hw")<=cnt("sw")?["hw","sw"]:["sw","hw"]):[G];
+    return pref.find(g=>!stall[g]&&cnt(g)<capG[g])||null;};
   const ctl=()=>{
     const now=performance.now();if(now-lastS<250)return;lastS=now;
-    smp.push({t:now,n:rcv});while(smp.length>40)smp.shift();
+    smp.push({t:now,n:rcv,r:ST.r,w:ST.w,sn:ST.n});while(smp.length>60)smp.shift();
+    const lg=lagP90(now-3000);lagMax=Math.max(lagMax,lg);
     for(const s of pool)if(s.st==="start"&&now-s.t0>40000)drop(s,"worker non avviato");
     if(err)return;
     if(race){raceStep(now);return;}
     if(!settled)return;
     if(probe){const sg=probe.sg;
-      if(sg.st==="on"&&now-sg.tReady>=4500){const r=rate(sg.tReady+1500);
-        if(r&&r.fps>probe.base*1.08){note(`${act()} tenuto`);backoff=20000;}
-        else{note(`${act()} tolto: nessun guadagno`);sg.st="ret";backoff=Math.min(backoff*2,120000);blockedUntil=now+backoff;}
+      if(sg.st==="dead"){probe=null;lastChange=now;return;}
+      if(sg.st==="on"&&now-sg.tReady>=4000){const from=sg.tReady+1000,r=rate(from);if(!r)return;
+        const gain=r.fps/probe.base-1,f=frT(from),rise=baseFr&&f?f/baseFr-1:0,g=sg.g,tag=`${cnt(g)} ${g}`;
+        if(gain<-0.03){note(`${tag} tolto: throughput ${(gain*100).toFixed(0)}%`);sg.st="ret";stall[g]=true;}
+        else if(gain<0.025){note(`${tag} tenuto: guadagno ${(gain*100).toFixed(1)}%`);stall[g]=true;}
+        else note(`${tag} +${(gain*100).toFixed(1)}%`);
+        if(rise>0.4){stopped=true;stopWhy=`saturazione: tempi per fotogramma +${(rise*100).toFixed(0)}%`;}
         probe=null;lastChange=now;}
-      else if(sg.st==="dead"){probe=null;}
       return;}
+    if(stopped)return;
     const a=act();
-    if(a>0&&a<cap&&a===alive().length&&now>=blockedUntil&&now-lastChange>=3500&&nC-nextMux>a*2+2){
-      const r=rate(now-2800);
-      if(r){const sg=spawn(false);probe={sg,base:r.fps};}}};
+    if(a>0&&a===alive().length&&now-lastChange>=500&&nC-nextMux>a*2+2){
+      if(lg>50){stopped=true;mainBottle=true;stopWhy=`saturazione: main thread in ritardo ${lg.toFixed(0)} ms`;return;}
+      const g=nextGroup();
+      if(!g){stopped=true;stopWhy=a>=capTot?(capMem<capCore?`limite memoria (${capTot} worker)`:`tetto worker (${capTot})`):"nessun guadagno";return;}
+      const r=rate(now-2800);if(!r)return;
+      if(!baseFr)baseFr=frT(now-2800);
+      const sg=spawn(false,g);probe={sg,base:r.fps};}};
   exporting=true;keepAwake();
   try{
-    const g0=race?"hw":G,k0=race?nhw:(cap>1?2:1),first=spawn(true,g0);for(let k=1;k<k0;k++)spawn(false,g0);
-    await Promise.race([first.ready,new Promise((_,rej)=>setTimeout(()=>rej(new Error("worker non avviato")),40000))]);
-    if(first.st==="dead"&&!race)throw err||new Error("worker non avviato");
+    const ws=[];
+    if(hybrid){ws.push(spawn(true,"hw"),spawn(false,"sw"));}
+    else{const g0=race?"hw":G,k0=race?nhw:(capG[g0]>1?2:1);ws.push(spawn(true,g0));for(let k=1;k<k0;k++)ws.push(spawn(false,g0));}
+    await Promise.race([Promise.all(ws.map(s=>s.ready)),new Promise((_,rej)=>setTimeout(()=>rej(new Error("worker non avviato")),40000))]);
+    if(!alive().length&&!race)throw err||new Error("worker non avviato");
     if(err)throw err;
     lastChange=performance.now();
     while(nextMux<nC){
@@ -1582,13 +1640,22 @@ async function encodeRW(pc,fps,prog){
       await waitMsg();
     }
     if(err)throw err;
-    muxer.finalize();diag(true);
+    muxer.finalize();if(!stopWhy)stopWhy=nC-nextMux<=0?"fine del video prima della saturazione":"";
+    diag(true);
     PIPE.mode=modeTxt();PIPE.race=raceTxt;PIPE.fmt=pc.fmt;PIPE.hist=histTxt();PIPE.max=hist.max;PIPE.rw=true;
-    return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
+    PIPE.hybrid=hybrid;PIPE.comp=hybrid?`${cnt("hw")} hw + ${cnt("sw")} sw`:`${cnt(G)} ${G}`;PIPE.stop=stopWhy;PIPE.byG=byG;PIPE.mainBusy=mainBusy/(performance.now()-t0)*100;PIPE.lagMax=lagMax;PIPE.capG=capG;
+    let buf=target.buffer;
+    if(hybrid)avc3Patch(buf);
+    return new Blob([buf],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
   }
-  finally{exporting=false;releaseAwake();for(const sg of pool){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
+  finally{clearInterval(lagTimer);exporting=false;releaseAwake();for(const sg of pool){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
   }finally{for(const b of toClose){try{b.close();}catch(e){}}}
 }
+// il muxer scrive sempre 'avc1' (parametri solo nell'avcC): con SPS/PPS in-band di encoder diversi la voce corretta e' 'avc3' (stessa lunghezza, avcC invariato)
+function avc3Patch(buf){const u=new Uint8Array(buf);
+  for(let i=0;i+20<u.length;i++)if(u[i]===0x73&&u[i+1]===0x74&&u[i+2]===0x73&&u[i+3]===0x64){ // 'stsd'
+    const j=i+16;if(u[j]===0x61&&u[j+1]===0x76&&u[j+2]===0x63&&u[j+3]===0x31){u[j+3]=0x33;return true;}}
+  throw new Error("voce avc1 non trovata nel file");}
 
 // formati piu' compressi: compaiono solo se il browser li sa codificare (prova a 1280x720, hardware o software)
 const FHINT={mp4:"",webm:"",hevc:"HEVC: file circa 30-40% più piccolo dell'H.264 a parità di qualità; si apre sulla maggior parte dei telefoni, iPhone, Windows/Mac recenti, ma non in tutti i browser.",
