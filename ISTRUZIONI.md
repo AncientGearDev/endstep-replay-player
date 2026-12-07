@@ -6,15 +6,23 @@ Apri: https://ancientgeardev.github.io/endstep-replay-player/
 
 1. Scarica da Endstep.cc il file `.esreplay.gz` e trascinalo nella pagina (o usa il selettore file).
 2. Imposta le opzioni di export:
+   - **Formato**: MP4 o WebM. **Risoluzione**: 720p-4K. **Qualità**. **FPS**: 24, 30 o 60.
+   - **Velocità**: 1x-8x.
    - **Comprimi i tempi morti** (oltre N s): taglia le attese lunghe.
-   - **Velocità** 1x/2x/4x/8x, **FPS**, **Risoluzione** (720p-4K), **Qualità**, **Formato** (MP4 H.264 o WebM VP9).
-   - **Immagini delle carte** (da Scryfall) e **Velocità massima** (disegna su canvas nascosto, anteprima ridotta).
+   - **Velocità massima** (attiva di default): l'anteprima resta ferma durante l'export e tutta la potenza va al video.
 3. Premi **Crea video**, poi **Salva video**.
 
+Cosa si vede nel video:
+- Immagini delle carte e dei token da Scryfall (se sei offline: carte testuali).
+- Animazioni; i testi dentro il video sono in inglese.
+- Pila ed effetti nella corsia laterale destra, dall'alto in basso, così non coprono il campo.
+- Ogni carta nuova che entra compare in anteprima a lato per un momento.
+- Il combattimento si svolge sul campo.
+
 Note:
-- Il video si calcola fotogramma per fotogramma, più veloce del tempo reale.
-- Lo schermo resta acceso da solo. Se cambi app o lo schermo si spegne, l'esportazione va in **pausa** e riprende quando torni nella pagina: su telefono/tablet lascia la pagina in primo piano.
-- Se qualcosa non va, copia la riga di **diagnostica** sotto il pulsante (testo selezionabile) e riportala.
+- Il video si calcola fotogramma per fotogramma, più veloce del tempo reale. Usa l'encoder hardware se disponibile, altrimenti quello software; in caso di problemi passa automaticamente al ripiego.
+- Lo schermo resta acceso durante l'export. Se la pagina va in background o lo schermo si spegne, l'export va in **pausa** e riprende al ritorno (limite dei browser): su telefono/tablet lascia la pagina in primo piano.
+- Sotto la barra c'è la riga di **diagnostica** (encoder hardware/software, fotogrammi/s, "x tempo reale"). Se l'export è lento, copiala (testo selezionabile) e inviala.
 
 ## 2. Registrare la scheda Endstep (solo PC, Chrome/Edge)
 
@@ -30,7 +38,7 @@ Serve per avere un video identico al replay originale su Endstep.
 
 Limiti:
 - Registra in tempo reale (a 4x un replay di 27 min dura ~7 min).
-- Puoi fare altro e lasciare questa scheda in secondo piano, ma **non ridurre a icona** la finestra di Endstep (su alcuni sistemi gli aggiornamenti si fermano).
+- La scheda del player può stare in secondo piano, ma **non ridurre a icona** la finestra di Endstep (su alcuni sistemi gli aggiornamenti si fermano).
 - Il player vede solo il video catturato, non la pagina: le pause sono rilevate dai cambiamenti dell'immagine (piccoli cambi come il cursore lampeggiante sono ignorati). Una scena lenta ma non ferma non viene tagliata.
 - L'analisi usa un Web Worker (Chrome 94+); altrimenti il fallback sul thread principale può essere più lento in secondo piano (lo stato lo indica).
 - Il formato dipende dal browser (MP4 se supportato, altrimenti WebM).

@@ -66,7 +66,7 @@ video{max-width:100%;border-radius:8px}
   <label>Risoluzione <select id="res"><option value="0.6667">720p</option><option value="1" selected>1080p</option><option value="1.3333">1440p</option><option value="2">4K</option></select></label>
   <label>Qualit&agrave; <select id="qual"><option value="0.04">Bassa (file piccolo)</option><option value="0.08">Media</option><option value="0.14" selected>Alta</option><option value="0.25">Massima</option></select></label>
   <label>Formato <select id="fmt"><option value="mp4" selected>MP4 (H.264)</option><option value="webm">WebM (VP9)</option></select></label>
-  <label title="Durante la creazione disegna su un canvas nascosto e aggiorna l'anteprima solo 2 volte al secondo: piu' veloce"><input type="checkbox" id="fast" checked> Velocit&agrave; massima</label>
+  <label title="Durante la creazione disegna su un canvas nascosto e l'anteprima resta ferma fino alla fine: piu' veloce"><input type="checkbox" id="fast" checked> Velocit&agrave; massima</label>
   <span>Durata video: <span id="dur">-</span></span>
  </div>
  <div class="row">
@@ -178,6 +178,7 @@ async function toText(x){
   }
   return new TextDecoder().decode(u);
 }
+const tokKey=c=>"tok:"+[c.name,[...new Set((c.color||"").replace(/[^WUBRG]/g,""))].sort().join(""),(c.subtypes||[]).join(" ")].join("|").toLowerCase();
 const hidden=c=>c.name==="Hidden card"||c.id>=1e9||c.faceDown;
 const ZONES=["hand","battlefield","graveyard","exile"];
 function sigZ(st){let s="";for(const p of st.players){s+="|"+p.handSize;for(const z of ZONES)for(const c of p[z]||[])s+=(c.id>=1e9?"h":c.id)+",";}return s;}
@@ -185,10 +186,11 @@ function sigC(st){let s="";for(const p of st.players){s+="|"+p.life;for(const c 
 function prepare(){
   const rs=S.recs,n=rs.length,st=new Array(n),bl=new Array(n),mj=new Array(n).fill(0);
   let cur=null,bm=null,atk=new Set(),prevSig=null,prevC=null,prevStack=0,prevH=null;
-  S.idName=new Map();S.cardById=new Map();const seen=new Set(),uniq=new Map();
+  S.idName=new Map();S.cardById=new Map();const seen=new Set(),uniq=new Map(),uniqT=new Map();
   const scan=s=>{ // elenco carte uniche (per le immagini) e nomi per id
     const add=c=>{if(!c||seen.has(c))return;seen.add(c);if(c.id<1e9&&c.name&&c.name!=="Hidden card"){S.idName.set(c.id,c.name);if(!S.cardById.has(c.id)&&!c.faceDown)S.cardById.set(c.id,c);
-      if(!c.isToken){const sk=c.selectedSetCode&&c.selectedCollectorNumber?(c.selectedSetCode+"/"+c.selectedCollectorNumber).toLowerCase():null,nk=c.name.toLowerCase(),k=sk||nk;
+      if(c.isToken){const k=tokKey(c);if(!uniqT.has(k))uniqT.set(k,{k,tok:true,name:c.name,p:c.power,t:c.toughness,col:c.color||"",cr:(c.types||[]).includes("Creature"),sub:(c.subtypes||[]).join(" ")});}
+      else{const sk=c.selectedSetCode&&c.selectedCollectorNumber?(c.selectedSetCode+"/"+c.selectedCollectorNumber).toLowerCase():null,nk=c.name.toLowerCase(),k=sk||nk;
         if(!uniq.has(k))uniq.set(k,{k,sk,nk,name:c.name,set:c.selectedSetCode,cn:c.selectedCollectorNumber});}}};
     for(const p of s.players)for(const z of ZONES)for(const c of p[z]||[])add(c);
     for(const x of s.stack)add(x.sourceCard);
@@ -220,7 +222,7 @@ function prepare(){
       prevSig=sz;prevC=sc;prevStack=stl;
     }
   }
-  S.states=st;S.blk=bl;S.mj=mj;S.uniq=[...uniq.values()];
+  S.states=st;S.blk=bl;S.mj=mj;S.uniq=[...uniq.values()];S.uniqT=[...uniqT.values()];
 }
 const LABELS={};
 async function load(input){
@@ -311,16 +313,27 @@ async function postCollection(ids){
   }
   throw new Error("troppe richieste");
 }
+async function searchTok(q){
+  for(let a=0;a<3;a++){
+    const r=await fetch("https://api.scryfall.com/cards/search?q="+encodeURIComponent(q)+"&unique=prints&include_extras=true&order=released&dir=desc",{headers:{"Accept":"application/json"}});
+    if(r.status===404)return{data:[]};
+    if(r.status===429){await sleep(1500);continue;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  }
+  throw new Error("troppe richieste");
+}
 function loadImg(url){
   return new Promise(res=>{const im=new Image();im.crossOrigin="anonymous";im.onload=()=>res(im);im.onerror=()=>res(null);im.src=url;});
 }
 async function startImages(){
   const run=++IMG.run;IMG.map=new Map();IMG.total=0;IMG.done=0;IMG.state="loading";IMG.avail=false;
-  const list=S.uniq;IMG.total=list.length;
+  const list=[...S.uniq,...(S.uniqT||[])];IMG.total=list.length;
   let netFail=0,got=0;
   const resolved=new Map(); // k -> info
   const todo=[];
-  for(const u of list){const c=lsGet(u.k);if(c)resolved.set(u.k,c);else todo.push(u);}
+  const tokTodo=[];
+  for(const u of list){const c=lsGet(u.k);if(c&&c.n)resolved.set(u.k,c);else if(u.tok){if(!(c&&c.nf&&Date.now()-c.nf<864e5))tokTodo.push(u);}else todo.push(u);}
   setSt(`Carico immagini carte 0/${list.length}`);
   const lookup=new Map();
   const fold=data=>{for(const cd of data){const fi=faceInfo(cd);if(!fi)continue;
@@ -343,6 +356,17 @@ async function startImages(){
     }
     pending=next;
   }
+  // token: ricerca per nome (la collection non li trova bene), una richiesta alla volta, >=110 ms tra l'una e l'altra
+  for(const u of tokTodo){
+    if(run!==IMG.run)return;if(netFail)break;
+    const pt=u.cr&&u.p!=null&&u.t!=null?` pow=${u.p} tou=${u.t}`:"",cs=[...new Set(u.col.replace(/[^WUBRG]/g,""))].join("").toLowerCase(),col=` c${cs.length?"="+cs:":c"}`,nm=` !"${u.name.replace(/"/g,"")}"`;
+    let fi=null;
+    for(const q of [`t:token${nm}${pt}${col}`,`t:token${nm}${col}`,`t:token${nm}`]){
+      try{const j=await searchTok(q);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;}catch(e){netFail++;break;}
+      await sleep(110);if(fi)break;
+    }
+    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}else if(!netFail)lsSet(u.k,{nf:Date.now()});
+  }
   if(netFail&&!resolved.size){IMG.state="fail";IMG.avail=false;IMG.on=false;
     setSt("Immagini non disponibili (rete bloccata o offline): uso le carte testuali.",true);$("useimg").checked=false;$("useimg").disabled=true;show(pos);return;}
   // download immagini
@@ -361,9 +385,11 @@ async function startImages(){
   show(pos);
 }
 function imgOf(c){
-  if(!IMG.on||c.isToken||hidden(c))return null;
-  const k=c.selectedSetCode&&c.selectedCollectorNumber?(c.selectedSetCode+"/"+c.selectedCollectorNumber).toLowerCase():c.name.toLowerCase();
-  const e=IMG.map.get(k)||IMG.map.get(c.name.toLowerCase());
+  if(!IMG.on||hidden(c))return null;
+  let e;
+  if(c.isToken)e=IMG.map.get(tokKey(c));
+  else{const k=c.selectedSetCode&&c.selectedCollectorNumber?(c.selectedSetCode+"/"+c.selectedCollectorNumber).toLowerCase():c.name.toLowerCase();
+    e=IMG.map.get(k)||IMG.map.get(c.name.toLowerCase());}
   if(!e)return null;
   const bk=(c.isTransformed||c.isBackFace)&&e.imb;if(!e.uid)e.uid=++UID;
   return{im:bk?e.imb:e.im,pt:e,uid:e.uid+(bk?"b":"f")};
@@ -524,6 +550,7 @@ function buildSeg(seg){
           if(e.zone==="hand"&&+st.turnNumber<=1){from={...libC(os),r:0,a:1};kind="draw";t0=250+drawn[os]++*110+(os==="me"?0:55);}
         }else if(e.zone==="hand"){from={...libC(os),r:0,a:1};kind="draw";t0=t+drawn[os]++*90;}
         else if(e.kind==="ab"){const src=tracks.get(e.card.sourceCard&&e.card.sourceCard.id);const sp=src&&evalTrack(src,t);from=sp?{...sp,w:sp.w*.8,h:sp.h*.6,a:0}:{...target,a:0};kind="abil";if(e.card.sourceCard)fx.glow.push({t,id:e.card.sourceCard.id,col:C.gold,dur:950,k:"abil"});}
+        else if(e.card.isToken&&e.zone==="bf"){from={...target,w:e.w*.5,h:e.h*.5,a:0};kind="token";}
         else if(lost[e.owner]>0){lost[e.owner]--;from={...handCenter(os),r:0,a:1};kind=e.zone==="stack"?"cast":isLand(e.card)?"drop":"enter";}
         else if(e.zone==="bf"){from={...target,w:e.w*.5,h:e.h*.5,a:0};kind=e.card.isToken?"token":"enter";}
         else if(e.zone==="stack"){from={...target,w:e.w*.6,h:e.h*.6,a:0};kind="cast";}
@@ -561,6 +588,7 @@ function buildSeg(seg){
   seg.tracks=tracks;
   { // anteprime scaglionate: ognuna resta ~1.5 s, la successiva parte almeno 650 ms dopo
     let ps=-1e9;fx.prev.sort((a,b)=>a.t-b.t);
+    {const m=[];for(const q of fx.prev){const l=q.kind==="token"&&m.slice(-4).reverse().find(x=>x.kind==="token"&&x.card.name===q.card.name&&x.owner===q.owner&&q.t-x.t<300);if(l)l.n=(l.n||1)+1;else m.push(q);}fx.prev=m;}
     for(const q of fx.prev){q.s=Math.max(q.t,ps+650);q.dur=1500;ps=q.s;}
   }
   buildCaptions(seg);
@@ -684,7 +712,22 @@ function back(w,h){
   ctx.strokeStyle=C.gold;ctx.lineWidth=Math.max(1,w*.02);rr(w*.06,w*.06,w*.88,h-w*.12,w*.04);ctx.stroke();
   const r=w*.14;ctx.fillStyle=C.gold;ctx.beginPath();ctx.moveTo(w/2,h/2-r*1.4);ctx.lineTo(w/2+r,h/2);ctx.lineTo(w/2,h/2+r*1.4);ctx.lineTo(w/2-r,h/2);ctx.fill();
 }
+function tokenCard(c){ // cornice token (senza immagine): bordo doppio dorato tratteggiato, etichetta TOKEN, tinta del colore
+  const w=120,h=168,t=tint(c);
+  rr(0,0,w,h,7);ctx.fillStyle=mix(t,"#14100b",.7);ctx.fill();
+  ctx.lineWidth=3;ctx.strokeStyle=C.gold;rr(1.5,1.5,w-3,h-3,7);ctx.stroke();
+  ctx.lineWidth=2;ctx.strokeStyle=t;ctx.setLineDash([5,3]);rr(6,6,w-12,h-12,5);ctx.stroke();ctx.setLineDash([]);
+  rr(30,10,60,16,8);ctx.fillStyle=C.gold;ctx.fill();text("TOKEN",60,18.5,f(11,"bold"),"#1a1209","center","middle");
+  const pad=12,lines=wrap(c.name,w-pad*2,f(15,"bold"),2);
+  lines.forEach((l,i)=>text(l,60,46+i*17,f(15,"bold"),C.text,"center"));
+  const y=46+lines.length*17;
+  ctx.globalAlpha=.35;ctx.fillStyle=t;ctx.beginPath();ctx.arc(60,y+30,18,0,7);ctx.fill();ctx.globalAlpha=1;
+  text(clip(typeLine(c),w-pad*2,f(11)),60,y+62,f(11),mix(t,C.text,.5),"center");
+  const kw=(c.keywords||[]).join(", ");if(kw)text(clip(kw,w-pad*2,"italic "+f(10)),60,y+76,"italic "+f(10),C.dim,"center");
+  if(c.oracleText&&c.oracleText!==kw&&h>150){const ls=wrap(c.oracleText.replace(/\s+/g," "),w-pad*2,f(9),2);ls.forEach((l,i)=>text(l,pad,y+90+i*11,f(9),"#b9ad92"));}
+}
 function textCard(c){
+  if(c.isToken)return tokenCard(c);
   const w=120,h=168,t=tint(c);
   rr(0,0,w,h,7);ctx.fillStyle=mix(t,"#14100b",.8);ctx.fill();
   ctx.lineWidth=2.5;ctx.strokeStyle=t;if(c.isToken)ctx.setLineDash([6,4]);rr(1,1,w-2,h-2,7);ctx.stroke();ctx.setLineDash([]);
@@ -1043,8 +1086,10 @@ function drawPlay(fr){
   {const act=(seg.fx.prev||[]).filter(q=>v>=q.s&&v<q.s+q.dur);
     act.forEach((q,k)=>{const x=(v-q.s)/q.dur,rank=act.length-1-k,a=Math.min(1,x*8,(1-x)*5),sc=.8+.2*ease(Math.min(1,x*6))-(x>.8?(x-.8)*.5:0);
       ctx.save();ctx.globalAlpha=a;ctx.translate(LX+LW/2-rank*10,PV_CY-rank*24);ctx.scale(sc,sc);ctx.translate(-PV_W/2,-PV_H/2);
-      dropShadow(PV_W,PV_H,"#d4a84a",26,!!imgOf(q.card));CUR={extra:0,ctr:0,pt:0};drawCard(q.card,PV_W,PV_H);ctx.restore();
-      if(rank===0){const pn=pname(q.owner),lab=q.kind==="cast"?`${pn} casts`:q.kind==="drop"?`${pn} plays a land`:q.kind==="token"?`${pn}: token created`:`${pn}: enters`;
+      dropShadow(PV_W,PV_H,"#d4a84a",26,!!imgOf(q.card));CUR={extra:0,ctr:0,pt:0};drawCard(q.card,PV_W,PV_H);
+        if(q.n>1){ctx.beginPath();ctx.arc(PV_W-6,18,22,0,7);ctx.fillStyle="#1a1209";ctx.fill();ctx.lineWidth=3;ctx.strokeStyle=C.gold;ctx.stroke();text("x"+q.n,PV_W-6,19,f(22,"bold"),C.text,"center","middle");}
+        ctx.restore();
+      if(rank===0){const pn=pname(q.owner),lab=q.kind==="cast"?`${pn} casts`:q.kind==="drop"?`${pn} plays a land`:q.kind==="token"?`${pn}: token created`+(q.n>1?` x${q.n}`:""):`${pn}: enters`;
         ctx.globalAlpha=a;text(clip(lab,LW-28,f(17,"bold")),LX+LW/2,PZ0+54,f(17,"bold"),C.text,"center");ctx.globalAlpha=1;}});}
   matchCard(seg,st,6,150);phasePanel(st,158,S.showLog?560:994);if(S.showLog)logPanel(seg,v,570,994);
   overlays(seg,v,st,fr,env,L);
@@ -1157,12 +1202,86 @@ async function encodeWebCodecs(pc,fps,prog){
     const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
     enc.encode(vf,{keyFrame:i%(fps*2)===0});vf.close();DG.r+=q1-q;DG.f+=performance.now()-q1;DG.n++;
     if(enc.encodeQueueSize>24){const w0=performance.now();await new Promise(res=>{const f=()=>{if(enc.encodeQueueSize<=12){enc.removeEventListener("dequeue",f);res();}};enc.addEventListener("dequeue",f);setTimeout(()=>{enc.removeEventListener("dequeue",f);res();},50);});DG.w+=performance.now()-w0;}
-    if(performance.now()-lastY>100){lastY=performance.now();prog(i/n);if(i)diag(i);if(OUT!==PREV&&performance.now()-lastP>500){lastP=performance.now();PREV.ctx.drawImage(OUT.cv,0,0,W,H);}if(i>fps*5){const el=(performance.now()-t0)/1000,left=el/i*(n-i);$("msg").textContent+=` · mancano ~${Math.ceil(left/60)} min`;}await yieldNow();}
+    if(performance.now()-lastY>100){lastY=performance.now();prog(i/n);if(i)diag(i);if(i>fps*5){const el=(performance.now()-t0)/1000,left=el/i*(n-i);$("msg").textContent+=` · mancano ~${Math.ceil(left/60)} min`;}await yieldNow();}
   }
   await enc.flush();muxer.finalize();
   }finally{exporting=false;releaseAwake();}
   return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
 }
+// ---- pipeline: encoder in Worker (uno o piu', segmenti contiguosi con keyframe iniziale); il main thread disegna e muxa ----
+const WSRC=`let enc=null,rec=0,cfg=null,first=true;
+const rep=()=>postMessage({t:"q",rec,qs:enc?enc.encodeQueueSize:0});
+onmessage=async e=>{const m=e.data;
+ try{
+ if(m.t==="init"){cfg=m.cfg;enc=new VideoEncoder({output:(c,md)=>{const d=new ArrayBuffer(c.byteLength);c.copyTo(d);const o={t:"c",type:c.type,ts:c.timestamp,dur:c.duration,data:d};
+   if(first){first=false;const dc=md&&md.decoderConfig;if(dc){o.dc={codec:dc.codec,codedWidth:dc.codedWidth,codedHeight:dc.codedHeight};if(dc.description){const b=dc.description,u=ArrayBuffer.isView(b)?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):new Uint8Array(b);o.dc.description=u.slice().buffer;}}}
+   postMessage(o,o.dc&&o.dc.description?[d,o.dc.description]:[d]);},error:x=>postMessage({t:"err",msg:String(x&&x.message||x)})});
+  enc.addEventListener("dequeue",rep);enc.configure(cfg);postMessage({t:"ready"});}
+ else if(m.t==="f"){rec++;enc.encode(m.frame,{keyFrame:m.key});m.frame.close();rep();}
+ else if(m.t==="flush"){await enc.flush();postMessage({t:"end"});}
+ }catch(x){postMessage({t:"err",msg:String(x&&x.message||x)});}};`;
+const sameBytes=(a,b)=>{if(!a||!b)return !a&&!b;if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true;};
+async function encodePipe(pc,fps,prog,K){
+  if(!window.Worker||!window.VideoFrame)throw new Error("Worker non disponibile");
+  await loadScript(LIB[pc.kind]);
+  const n=Math.ceil(S.total/1000*fps),G=fps*2,BL=8,WIN=12;
+  const per=Math.max(G,Math.ceil(n/K/G)*G),segs=[];
+  for(let a=0;a<n;a+=per)segs.push({a,b:Math.min(n,a+per),cur:a,sent:0,rec:0,qs:0,chunks:[],dc:null,end:false,w:null});
+  K=segs.length;
+  const url=URL.createObjectURL(new Blob([WSRC],{type:"text/javascript"}));
+  let err=null,mism=false,wake=null;const wk=()=>{if(wake){const f=wake;wake=null;f();}};
+  const waitMsg=()=>new Promise(r=>{wake=r;setTimeout(wk,40);});
+  const t0=performance.now(),DG={r:0,f:0,w:0,n:0};let lastY=0,lastP=0,lastD=0;
+  const modeTxt=`pipeline worker, ${K} encoder ${K>1?"paralleli":"singolo"}, ${pc.hw?"hardware":"software"}`;
+  const diag=i=>{const el=(performance.now()-t0)/1000,fo=i/el;$("diag").textContent=`${modeTxt} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${fo.toFixed(1)} fotogrammi/s = ${(fo/fps).toFixed(1)}x tempo reale · disegno ${(DG.r/DG.n).toFixed(1)} ms · frame+invio ${(DG.f/DG.n).toFixed(1)} ms · attesa encoder ${(DG.w/el/10).toFixed(0)}% · core: ${navigator.hardwareConcurrency||"?"}`+(PIPE.note?` · fallback: ${PIPE.note}`:"");};
+  exporting=true;keepAwake();
+  try{
+    await Promise.all(segs.map((sg,k)=>new Promise((res,rej)=>{
+      const w=sg.w=new Worker(url);
+      w.onerror=e=>{err=err||new Error("worker: "+(e.message||"errore"));wk();rej(err);};
+      w.onmessage=ev=>{const m=ev.data;
+        if(m.t==="ready")res();
+        else if(m.t==="q"){sg.rec=m.rec;sg.qs=m.qs;wk();}
+        else if(m.t==="c"){
+          if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;sg.dc={...m.dc,description:d};if(segs[0].dc&&sg!==segs[0]&&!sameBytes(segs[0].dc.description,d))mism=true;}
+          sg.chunks.push(m);wk();}
+        else if(m.t==="end"){sg.end=true;wk();}
+        else if(m.t==="err"){err=err||new Error("encoder: "+m.msg);wk();rej(err);}};
+      w.postMessage({t:"init",cfg:pc.cfg});})));
+    // schedulazione a blocchi in round-robin: tutti gli encoder lavorano in parallelo, ogni blocco e' sequenziale (il salto dei fotogrammi identici resta efficace)
+    for(let left=n;left>0;){
+      for(const sg of segs){
+        for(let j=0;j<BL&&sg.cur<sg.b;j++){
+          if(err)throw err;if(mism)throw new Error("DESC");
+          if(document.hidden){$("msg").textContent="In pausa: torna su questa pagina per continuare (il browser blocca il lavoro in background).";await waitVisible();}
+          if(sg.sent-sg.rec+sg.qs>=WIN){const w0=performance.now();while(sg.sent-sg.rec+sg.qs>=WIN&&!err&&!mism)await waitMsg();DG.w+=performance.now()-w0;}
+          const i=sg.cur++;left--;
+          const q=performance.now();renderAt(i*1000/fps);const q1=performance.now();
+          const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
+          sg.w.postMessage({t:"f",frame:vf,key:i===sg.a||i%G===0},[vf]);sg.sent++;
+          DG.r+=q1-q;DG.f+=performance.now()-q1;DG.n++;
+          if(performance.now()-lastY>100){lastY=performance.now();prog((n-left)/n);if(DG.n>1)diag(n-left);
+            
+            await yieldNow();}
+        }
+      }
+    }
+    for(const sg of segs)sg.w.postMessage({t:"flush"});
+    while(!segs.every(x=>x.end)){if(err)throw err;if(mism)throw new Error("DESC");await waitMsg();}
+    if(err)throw err;if(mism)throw new Error("DESC");
+    const tot=segs.reduce((a,x)=>a+x.chunks.length,0);if(tot!==n)throw new Error(`fotogrammi codificati ${tot}/${n}`);
+    const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
+    const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
+    let firstC=true;
+    for(const sg of segs){if(sg.chunks[0].type!=="key")throw new Error("segmento senza keyframe");
+      for(const c of sg.chunks){const ch=new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data});
+        muxer.addVideoChunk(ch,firstC?{decoderConfig:segs[0].dc}:undefined);firstC=false;}}
+    muxer.finalize();diag(n);
+    PIPE.mode=modeTxt;PIPE.K=K;
+    return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
+  }finally{exporting=false;releaseAwake();for(const sg of segs){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
+}
+const PIPE={};
 async function encodeRecorder(fps,prog,bps){ // tempo reale
   const mime=["video/webm;codecs=vp9","video/webm"].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
   if(!mime)throw new Error("Nessun encoder video disponibile in questo browser");
@@ -1184,12 +1303,27 @@ $("go").onclick=async()=>{
     if(IMG.state==="loading"){$("msg").textContent="Attendo le immagini delle carte...";while(IMG.state==="loading")await sleep(200);}
     SC=+$("res").value;
     // velocita' massima: si disegna su un canvas fuori schermo, l'anteprima visibile si aggiorna 2 volte al secondo
-    if($("fast").checked){const xc=document.createElement("canvas");xc.width=even(W*SC);xc.height=even(H*SC);OUT={cv:xc,ctx:xc.getContext("2d",{alpha:false})};}
+    if($("fast").checked){const xc=document.createElement("canvas");xc.width=even(W*SC);xc.height=even(H*SC);OUT={cv:xc,ctx:xc.getContext("2d",{alpha:false,willReadFrequently:!!(window.ES&&ES.expWRF)})};}
     else{cv.width=even(W*SC);cv.height=even(H*SC);OUT=PREV;invalidate();}
     renderAt(S.total/3);
-    if(IMG.on&&tainted()){IMG.on=false;FC.clear();fcPix=0;if(OUT===PREV)cv.width=cv.width;else{const xc=document.createElement("canvas");xc.width=OUT.cv.width;xc.height=OUT.cv.height;OUT={cv:xc,ctx:xc.getContext("2d",{alpha:false})};}invalidate();note+=" Le immagini non sono esportabili (canvas protetto): video con carte testuali.";}
+    if(IMG.on&&tainted()){IMG.on=false;FC.clear();fcPix=0;if(OUT===PREV)cv.width=cv.width;else{const xc=document.createElement("canvas");xc.width=OUT.cv.width;xc.height=OUT.cv.height;OUT={cv:xc,ctx:xc.getContext("2d",{alpha:false,willReadFrequently:!!(window.ES&&ES.expWRF)})};}invalidate();note+=" Le immagini non sono esportabili (canvas protetto): video con carte testuali.";}
     const pc=await pickCodec(fps,want,bpp);
-    if(pc){if(pc.kind!==want)note+=` (${want.toUpperCase()} non supportato da questo browser, uso ${pc.kind.toUpperCase()})`;blob=await encodeWebCodecs(pc,fps,prog);ext=pc.kind;}
+    if(pc){if(pc.kind!==want)note+=` (${want.toUpperCase()} non supportato da questo browser, uso ${pc.kind.toUpperCase()})`;
+      // modalita': auto = pipeline con encoder paralleli, poi worker singolo, poi percorso semplice (ogni errore scala al successivo)
+      const em=window.ES&&ES.expMode||"auto",hc=navigator.hardwareConcurrency||2;
+      let K=window.ES&&ES.expK||Math.max(1,Math.min(hc-1,pc.hw?2:4));
+      const plan=em==="simple"?["simple"]:em==="worker"?["worker","simple"]:em==="parallel"?["parallel","worker","simple"]:(K>1?["parallel","worker","simple"]:["worker","simple"]);
+      let why="";PIPE.note="";
+      for(const m of plan){
+        try{
+          if(m==="simple"){blob=await encodeWebCodecs(pc,fps,prog);if(why)$("diag").textContent+=" · modalita' semplice, fallback: "+why;}
+          else blob=await encodePipe(pc,fps,prog,m==="worker"?1:K);
+          break;
+        }catch(e){why=(why?why+"; ":"")+(e&&e.message==="DESC"?"decoder config diversi":(e&&e.message||e));console.warn("export",m,e);blob=null;
+          PIPE.note=why+(why==="decoder config diversi"?" (avcC diversi tra gli encoder: uso un solo encoder)":"");
+          if(m!=="simple")$("diag").textContent="Fallback dopo errore ("+m+"): "+PIPE.note;}
+      }
+      if(!blob)throw new Error("codifica non riuscita: "+why);ext=pc.kind;}
     else{$("msg").textContent="WebCodecs non disponibile: registrazione in tempo reale...";$("diag").textContent="Encoder: MediaRecorder (tempo reale, nessun encoder WebCodecs compatibile)";if(OUT!==PREV){cv.width=even(W*SC);cv.height=even(H*SC);OUT=PREV;invalidate();}blob=await encodeRecorder(fps,prog,Math.round(cv.width*cv.height*fps*bpp));ext="webm";if(want!=="webm")note+=" (MP4 non disponibile qui, uso WebM)";}
     const url=URL.createObjectURL(blob),name=`endstep-replay-${OUT.cv.height}p${fps}.${ext}`;
     $("vid").src=url;$("out").hidden=false;
