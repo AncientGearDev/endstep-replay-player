@@ -1250,70 +1250,119 @@ onmessage=async e=>{const m=e.data;
  else if(m.t==="flush"){await enc.flush();postMessage({t:"end"});}
  }catch(x){postMessage({t:"err",msg:String(x&&x.message||x)});}};`;
 const sameBytes=(a,b)=>{if(!a||!b)return !a&&!b;if(a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true;};
+// K=0: pool adattivo (parte da 1 encoder, ne aggiunge finche' il throughput sale, li toglie se non servono); K>=1: pool fisso (test/ripiego)
+// Il video e' diviso in blocchi di 2 s (GOP, keyframe iniziale). Ogni encoder prende il prossimo blocco libero; i blocchi codificati vengono muxati
+// rigorosamente in ordine. Un blocco entra nel file solo se completo e prodotto da un encoder compatibile (stesso avcC).
 async function encodePipe(pc,fps,prog,K){
   if(!window.Worker||!window.VideoFrame)throw new Error("Worker non disponibile");
   await loadScript(LIB[pc.kind]);
-  const n=Math.ceil(S.total/1000*fps),G=fps*2,BL=8,WIN=12;
-  const per=Math.max(G,Math.ceil(n/K/G)*G),segs=[];
-  for(let a=0;a<n;a+=per)segs.push({a,b:Math.min(n,a+per),cur:a,sent:0,rec:0,qs:0,chunks:[],dc:null,end:false,w:null});
-  K=segs.length;
+  const n=Math.ceil(S.total/1000*fps),G=fps*2,BL=8,WIN=12,nC=Math.ceil(n/G),LOOK=24;
+  const hc=navigator.hardwareConcurrency||2,fixed=K>0;
+  let cap=fixed?Math.min(K,nC):Math.max(1,Math.min(hc,8,nC));
+  const chunks=[];for(let c=0;c<nC;c++)chunks.push({c,a:c*G,b:Math.min(n,(c+1)*G),out:[],got:0,bytes:0,done:false,w:null});
+  const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
+  const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
   const url=URL.createObjectURL(new Blob([WSRC],{type:"text/javascript"}));
-  let err=null,mism=false,wake=null,bytes=0,nch=0;const wk=()=>{if(wake){const f=wake;wake=null;f();}};
+  const pool=[],redo=[],hist={path:[1],notes:[],max:1},smp=[];
+  let nextNew=0,nextMux=0,firstC=true,ref=null,seq=0,err=null,wake=null,rcv=0,bytes=0,nch=0,rr=0,probe=null,blockedUntil=0,backoff=20000,lastChange=0,lastProg=performance.now(),lastS=0;
+  const wk=()=>{if(wake){const f=wake;wake=null;f();}};
   const waitMsg=()=>new Promise(r=>{wake=r;setTimeout(wk,40);});
-  const t0=performance.now(),DG={r:0,f:0,w:0,n:0};let lastY=0,lastP=0,lastD=0;
-  const modeTxt=`pipeline worker, ${K} encoder ${K>1?"paralleli":"singolo"}, ${pc.hw?"hardware":"software"}`;
-  const diag=(i,fin)=>{const el=(performance.now()-t0)/1000,fo=i/el;$("diag").textContent=`${modeTxt} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · ${fo.toFixed(1)} fotogrammi/s = ${(fo/fps).toFixed(1)}x tempo reale · disegno ${(DG.r/DG.n).toFixed(1)} ms · frame+invio ${(DG.f/DG.n).toFixed(1)} ms · attesa encoder ${(DG.w/el/10).toFixed(0)}% · core: ${navigator.hardwareConcurrency||"?"}`+(PIPE.kn?` · ${PIPE.kn}`:"")+(PIPE.note?` · fallback: ${PIPE.note}`:"");};
+  const t0=performance.now(),DG={r:0,f:0,w:0,n:0};let lastY=0,fedN=0;
+  const alive=()=>pool.filter(s=>s.st!=="dead"),act=()=>pool.filter(s=>s.st==="on").length;
+  const note=t=>{hist.notes.push(t);if(hist.notes.length>6)hist.notes.shift();};
+  const rate=from=>{const c=smp[smp.length-1];if(!c)return null;const s=smp.find(x=>x.t>=from);if(!s||c.t-s.t<500)return null;const dt=c.t-s.t;return{fps:(c.n-s.n)/dt*1000,wf:(c.w-s.w)/dt};};
+  const drop=(sg,why)=>{ // toglie un encoder: i blocchi non completi tornano in coda
+    if(sg.st==="dead")return;sg.st="dead";try{sg.w.terminate();}catch(e){}
+    for(const ch of sg.pend){ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);}sg.pend.clear();sg.ch=null;if(sg.res){sg.res(false);sg.res=null;}
+    if(why){note(`encoder ${sg.id+1} errore: ${why}`);cap=Math.min(cap,Math.max(1,act()));lastChange=performance.now();
+      if(probe&&probe.sg===sg){probe=null;blockedUntil=performance.now()+backoff;}
+      if(!alive().length)err=err||new Error(why);}
+    wk();};
+  const pump=()=>{while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
+    for(const c of ch.out){muxer.addVideoChunk(new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data}),firstC?{decoderConfig:ref||undefined}:undefined);firstC=false;}
+    bytes+=ch.bytes;nch+=ch.out.length;ch.out=null;nextMux++;}};
+  const spawn=()=>{
+    const sg={id:seq++,w:new Worker(url),st:"start",ch:null,cur:0,sent:0,rec:0,qs:0,pend:new Set(),fl:false,t0:performance.now(),tReady:0,res:null};
+    sg.ready=new Promise(r=>{sg.res=r;});
+    sg.w.onerror=e=>drop(sg,"worker: "+(e.message||"errore"));
+    sg.w.onmessage=ev=>{const m=ev.data;if(sg.st==="dead")return;
+      if(m.t==="ready"){if(sg.st==="start")sg.st="on";sg.tReady=performance.now();if(sg.res){sg.res(true);sg.res=null;}wk();}
+      else if(m.t==="q"){sg.rec=m.rec;sg.qs=m.qs;wk();}
+      else if(m.t==="c"){
+        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;
+          if(!ref)ref={...m.dc,description:d};else if(!sameBytes(ref.description,d)){drop(sg,"avcC diverso dal primo encoder");return;}}
+        const ci=Math.floor(Math.round(m.ts*fps/1e6)/G),ch=chunks[ci];if(!ch||ch.done||ch.w!==sg)return;
+        ch.out.push(m);ch.bytes+=m.data.byteLength;ch.got++;rcv++;lastProg=performance.now();
+        if(ch.got===ch.b-ch.a){
+          if(!ch.out.some(x=>x.ts===Math.round(ch.a*1e6/fps)&&x.type==="key")){drop(sg,"blocco senza keyframe");return;}
+          ch.done=true;sg.pend.delete(ch);pump();}
+        wk();}
+      else if(m.t==="end"){sg.fl=false;if(sg.st==="ret")drop(sg);wk();}
+      else if(m.t==="err")drop(sg,"encoder: "+m.msg);};
+    pool.push(sg);sg.w.postMessage({t:"init",cfg:pc.cfg,qopt:pc.qopt});return sg;};
+  const take=()=>{if(redo.length){redo.sort((x,y)=>x-y);return chunks[redo.shift()];}
+    if(nextNew<nC&&nextNew<nextMux+LOOK)return chunks[nextNew++];return null;};
+  const retire=sg=>{if(sg.st==="on")sg.st="ret";};
+  const modeTxt=()=>fixed?`pipeline worker, pool fisso ${act()} encoder, ${pc.hw?"hardware":"software"}`:`pipeline worker adattiva, ${pc.hw?"hardware":"software"}`;
+  const histTxt=()=>hist.path.join("→")+(hist.notes.length?" ("+hist.notes.join(", ")+")":"");
+  const diag=(i,fin)=>{const el=(performance.now()-t0)/1000,fo=i/el,r=rate(performance.now()-2500),thr=r?r.fps:fo;
+    $("diag").textContent=`${modeTxt()} · encoder attivi ${act()} (max provati ${hist.max}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno ${(DG.r/Math.max(1,DG.n)).toFixed(1)} ms · frame+invio ${(DG.f/Math.max(1,DG.n)).toFixed(1)} ms · attesa encoder ${(DG.w/el/10).toFixed(0)}% · core: ${hc}`+(PIPE.kn?` · ${PIPE.kn}`:"")+(PIPE.note?` · fallback: ${PIPE.note}`:"");};
+  const ctl=()=>{
+    const now=performance.now();if(now-lastS<250)return;lastS=now;
+    smp.push({t:now,n:rcv,w:DG.w});while(smp.length>40)smp.shift();
+    for(const s of pool)if(s.st==="start"&&now-s.t0>15000)drop(s,"encoder non avviato");
+    if(fixed||err)return;
+    if(probe){const sg=probe.sg;
+      if(sg.st==="on"&&now-sg.tReady>=3500){const r=rate(sg.tReady+700);
+        if(r&&r.fps>probe.base*1.08){note(`${act()} tenuto`);backoff=20000;}
+        else{note(`${act()} tolto: nessun guadagno`);retire(sg);backoff=Math.min(backoff*2,120000);blockedUntil=now+backoff;}
+        probe=null;lastChange=now;}
+      return;}
+    const a=act();
+    if(a<cap&&a===alive().length&&now>=blockedUntil&&now-lastChange>=3500&&nC-nextMux>a+3){
+      const r=rate(now-2800);
+      if(r&&r.wf>0.30){const sg=spawn();probe={sg,base:r.fps};hist.path.push(a+1);hist.max=Math.max(hist.max,a+1);}}};
   exporting=true;keepAwake();
   try{
-    await Promise.all(segs.map((sg,k)=>new Promise((res,rej)=>{
-      const w=sg.w=new Worker(url);
-      w.onerror=e=>{err=err||new Error("worker: "+(e.message||"errore"));wk();rej(err);};
-      w.onmessage=ev=>{const m=ev.data;
-        if(m.t==="ready")res();
-        else if(m.t==="q"){sg.rec=m.rec;sg.qs=m.qs;wk();}
-        else if(m.t==="c"){
-          if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;sg.dc={...m.dc,description:d};if(segs[0].dc&&sg!==segs[0]&&!sameBytes(segs[0].dc.description,d))mism=true;}
-          sg.chunks.push(m);bytes+=m.data.byteLength;nch++;wk();}
-        else if(m.t==="end"){sg.end=true;wk();}
-        else if(m.t==="err"){err=err||new Error("encoder: "+m.msg);wk();rej(err);}};
-      w.postMessage({t:"init",cfg:pc.cfg,qopt:pc.qopt});})));
-    // schedulazione a blocchi in round-robin: tutti gli encoder lavorano in parallelo, ogni blocco e' sequenziale (il salto dei fotogrammi identici resta efficace)
-    for(let left=n;left>0;){
-      for(const sg of segs){
-        for(let j=0;j<BL&&sg.cur<sg.b;j++){
-          if(err)throw err;if(mism)throw new Error("DESC");
-          if(document.hidden){$("msg").textContent="In pausa: torna su questa pagina per continuare (il browser blocca il lavoro in background).";await waitVisible();}
-          if(sg.sent-sg.rec+sg.qs>=WIN){const w0=performance.now();while(sg.sent-sg.rec+sg.qs>=WIN&&!err&&!mism)await waitMsg();DG.w+=performance.now()-w0;}
-          const i=sg.cur++;left--;
+    const first=spawn();
+    if(fixed)for(let k=1;k<cap;k++)spawn();
+    await Promise.race([first.ready,new Promise((_,rej)=>setTimeout(()=>rej(new Error("encoder non avviato")),15000))]);
+    if(first.st==="dead")throw err||new Error("encoder non avviato");
+    if(fixed)await Promise.all(pool.map(s=>s.ready));
+    if(err)throw err;
+    lastChange=performance.now();
+    while(nextMux<nC){
+      if(err)throw err;
+      ctl();
+      if(document.hidden){$("msg").textContent="In pausa: torna su questa pagina per continuare (il browser blocca il lavoro in background).";await waitVisible();lastProg=performance.now();}
+      let did=false;const L=pool.length;
+      for(let k=0;k<L&&!did;k++){const sg=pool[(rr+k)%L];if((sg.st!=="on"&&sg.st!=="ret")||sg.fl)continue;
+        if(!sg.ch&&sg.st==="on"){const ch=take();if(ch){sg.ch=ch;ch.w=sg;sg.cur=ch.a;sg.pend.add(ch);}}
+        if(!sg.ch)continue;
+        const free=WIN-(sg.sent-sg.rec+sg.qs);if(free<=0)continue;
+        const ch=sg.ch,cnt=Math.min(BL,free,ch.b-sg.cur);
+        for(let j=0;j<cnt;j++){const i=sg.cur++;
           const q=performance.now();renderAt(i*1000/fps);const q1=performance.now();
           const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
-          sg.w.postMessage({t:"f",frame:vf,key:i===sg.a||i%G===0},[vf]);sg.sent++;
-          DG.r+=q1-q;DG.f+=performance.now()-q1;DG.n++;
-          if(performance.now()-lastY>100){lastY=performance.now();prog((n-left)/n);if(DG.n>1)diag(n-left);
-            
-            await yieldNow();}
-        }
-      }
+          sg.w.postMessage({t:"f",frame:vf,key:i===ch.a},[vf]);sg.sent++;fedN++;
+          DG.r+=q1-q;DG.f+=performance.now()-q1;DG.n++;}
+        if(sg.cur>=ch.b)sg.ch=null;
+        rr=(rr+k+1)%L;did=true;}
+      const now=performance.now();
+      if(now-lastY>100){lastY=now;prog(Math.min(1,fedN/n));if(DG.n>1)diag(fedN);await yieldNow();}
+      if(!did){
+        const work=redo.length>0||nextNew<nC;
+        for(const sg of pool)if((sg.st==="on"||sg.st==="ret")&&!sg.ch&&!sg.fl&&(sg.st==="ret"||sg.pend.size&&(!work||now-lastProg>400))){sg.fl=true;sg.w.postMessage({t:"flush"});}
+        const w0=performance.now();await waitMsg();DG.w+=performance.now()-w0;}
     }
-    for(const sg of segs)sg.w.postMessage({t:"flush"});
-    while(!segs.every(x=>x.end)){if(err)throw err;if(mism)throw new Error("DESC");await waitMsg();}
-    if(err)throw err;if(mism)throw new Error("DESC");
-    const tot=segs.reduce((a,x)=>a+x.chunks.length,0);if(tot!==n)throw new Error(`fotogrammi codificati ${tot}/${n}`);
-    const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
-    const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
-    let firstC=true;
-    for(const sg of segs){if(sg.chunks[0].type!=="key")throw new Error("segmento senza keyframe");
-      for(const c of sg.chunks){const ch=new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data});
-        muxer.addVideoChunk(ch,firstC?{decoderConfig:segs[0].dc}:undefined);firstC=false;}}
+    if(err)throw err;
     muxer.finalize();diag(n,true);
-    PIPE.mode=modeTxt;PIPE.K=K;
+    PIPE.mode=modeTxt();PIPE.hist=histTxt();PIPE.max=hist.max;
     return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
-  }catch(e){throw earlyErr(K,t0,e);}
-  finally{exporting=false;releaseAwake();for(const sg of segs){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
+  }
+  finally{exporting=false;releaseAwake();for(const sg of pool){try{sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
 }
 const PIPE={};
-// errore entro i primi ~2 s con piu' encoder: il chiamante riprova con un encoder in meno
-const earlyErr=(K,t0,e)=>{if(K>1&&performance.now()-t0<2500&&e&&e.message!=="DESC"){const x=new Error("EARLY");x.reason=e.message||String(e);return x;}return e;};
 async function encodeRecorder(fps,prog,bps){ // tempo reale
   const mime=["video/webm;codecs=vp9","video/webm"].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
   if(!mime)throw new Error("Nessun encoder video disponibile in questo browser");
@@ -1345,19 +1394,17 @@ $("go").onclick=async()=>{
       if(pc.kind!==want)note=` (${want.toUpperCase()} non supportato da questo browser, uso ${pc.kind.toUpperCase()})`;
       // modalita': auto = pipeline con encoder paralleli, poi worker singolo, poi percorso semplice (ogni errore scala al successivo)
       const em=window.ES&&ES.expMode||"auto",hc=navigator.hardwareConcurrency||2;
-      let K=window.ES&&ES.expK||Math.max(1,Math.min(hc-1,4));
-      const plan=em==="simple"?["simple"]:em==="worker"?["worker","simple"]:em==="parallel"?["parallel","worker","simple"]:(K>1?["parallel","worker","simple"]:["worker","simple"]);
-      let why="";PIPE.note="";PIPE.kn=K>1?`K iniziale ${K}`:"";blob=null;
+      const fx=window.ES&&ES.expK||0; // expK: pool fisso (test); altrimenti adattivo
+      const plan=em==="simple"?["simple"]:em==="worker"?["worker","simple"]:hc<2&&!fx?["worker","simple"]:["parallel","worker","simple"];
+      let why="";PIPE.note="";PIPE.kn=fx?`pool fisso ${fx}`:"";blob=null;
       for(const m of plan){
         try{
           if(m==="simple"){blob=await encodeWebCodecs(pc,fps,prog);if(why)$("diag").textContent+=" · modalita' semplice, fallback: "+why;}
           else if(m==="worker")blob=await encodePipe(pc,fps,prog,1);
-          else{ // parallelo adattivo: se un encoder extra fallisce subito, riparte con uno in meno
-            for(;;){try{blob=await encodePipe(pc,fps,prog,K);break;}
-              catch(e){if(e&&e.message==="EARLY"&&K>1){PIPE.kn+=` · ${K} encoder non riusciti (${e.reason}) -> ${K-1}`;console.warn("K",K,e.reason);K--;if(K===1){blob=await encodePipe(pc,fps,prog,1);break;}}else throw e;}}}
+          else blob=await encodePipe(pc,fps,prog,fx); // adattivo: aggiunge/toglie encoder da solo; un encoder che fallisce viene escluso senza fermare l'export
           break;
-        }catch(e){why=(why?why+"; ":"")+(e&&e.message==="DESC"?"decoder config diversi":(e&&e.message||e));console.warn("export",m,e);blob=null;
-          PIPE.note=why+(why==="decoder config diversi"?" (avcC diversi tra gli encoder: uso un solo encoder)":"");
+        }catch(e){why=(why?why+"; ":"")+(e&&e.message||e);console.warn("export",m,e);blob=null;
+          PIPE.note=why;
           if(m!=="simple")$("diag").textContent="Fallback dopo errore ("+m+"): "+PIPE.note;}
       }
       if(blob){ext=pc.kind;break;}
