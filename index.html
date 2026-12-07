@@ -73,6 +73,7 @@ video{max-width:100%;border-radius:8px}
   <button id="go" class="main" type="button">Crea video</button>
   <progress id="prog" value="0" max="1" hidden></progress>
   <span id="msg"></span>
+  <small id="diag" style="flex-basis:100%;opacity:.7;user-select:all"></small>
  </div>
  <p style="margin:0;font-size:14px;opacity:.75">Il video si calcola fotogramma per fotogramma, pi&ugrave; veloce del tempo reale: non serve guardarlo. Lo schermo resta acceso da solo; se cambi app o spegni lo schermo l'esportazione si mette in pausa e riprende quando torni qui.</p>
  <div class="row" id="out" hidden style="flex-direction:column;align-items:flex-start">
@@ -1098,11 +1099,14 @@ const even=x=>Math.round(x/2)*2;
 async function pickCodec(fps,want,bpp){
   if(!window.VideoEncoder)return null;
   const w=even(W*SC),h=even(H*SC),base={width:w,height:h,framerate:fps,bitrate:Math.round(w*h*fps*bpp)};
-  const all=[["mp4","avc1.640034","avc"],["mp4","avc1.640033","avc"],["mp4","avc1.640028","avc"],["webm","vp09.00.51.08","V_VP9"],["webm","vp09.00.40.08","V_VP9"]];
+  // profili H.264 High/Main/Baseline (i chip dei telefoni spesso hanno solo Main/Baseline), livelli 5.2/5.1/4.2/4.0
+  const avc=[];for(const pr of ["64","4d","42"])for(const lv of ["34","33","2a","28"])avc.push(["mp4","avc1."+pr+"00"+lv,"avc"]);
+  const all=[...avc,["webm","vp09.00.51.08","V_VP9"],["webm","vp09.00.40.08","V_VP9"],["webm","vp8","V_VP8"]];
   const order=[...all.filter(c=>c[0]===want),...all.filter(c=>c[0]!==want)];
-  for(const [kind,codec,mc] of order){
-    for(const hw of ["prefer-hardware","no-preference"]){const cfg={...base,codec,hardwareAcceleration:hw,latencyMode:"quality"};
-      try{const r=await VideoEncoder.isConfigSupported(cfg);if(r.supported)return{kind,mc,w,h,cfg,hw:hw==="prefer-hardware"};}catch(e){}}
+  // prima cerca un encoder hardware in qualunque formato compatibile, poi software
+  for(const hw of ["prefer-hardware","no-preference"])for(const lat of ["quality","realtime"])for(const [kind,codec,mc] of order){
+    const cfg={...base,codec,hardwareAcceleration:hw,latencyMode:lat};if(kind==="mp4")cfg.avc={format:"avc"};
+    try{const r=await VideoEncoder.isConfigSupported(cfg);if(r.supported)return{kind,mc,w,h,cfg,hw:hw==="prefer-hardware"};}catch(e){}
   }
   return null;
 }
@@ -1112,16 +1116,17 @@ async function encodeWebCodecs(pc,fps,prog){
   const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
   let err=null;const enc=new VideoEncoder({output:(c,m)=>muxer.addVideoChunk(c,m),error:e=>err=e});
   enc.configure(pc.cfg);
-  let lastY=0,lastP=0;const n=Math.ceil(S.total/1000*fps),t0=performance.now();exporting=true;keepAwake();
+  let lastY=0,lastP=0;const n=Math.ceil(S.total/1000*fps),t0=performance.now();const DG={r:0,f:0,n:0,w:0};
+  const diag=i=>{const el=(performance.now()-t0)/1000,fpsOut=i/el;$("diag").textContent=`Encoder: ${pc.cfg.codec} ${pc.hw?"hardware":"software"} (${pc.w}x${pc.h}) · ${fpsOut.toFixed(1)} fotogrammi/s = ${(fpsOut/fps).toFixed(1)}x tempo reale · disegno ${(DG.r/DG.n).toFixed(1)} ms · copia+codifica ${(DG.f/DG.n).toFixed(1)} ms · attesa encoder ${(DG.w/el/10).toFixed(0)}% · core: ${navigator.hardwareConcurrency||"?"}`;};exporting=true;keepAwake();
   try{
   for(let i=0;i<n;i++){
     if(err)throw err;
     if(document.hidden){$("msg").textContent="In pausa: torna su questa pagina per continuare (il browser blocca il lavoro in background).";await waitVisible();}
-    renderAt(i*1000/fps);
+    let q=performance.now();renderAt(i*1000/fps);const q1=performance.now();
     const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
-    enc.encode(vf,{keyFrame:i%(fps*2)===0});vf.close();
-    if(enc.encodeQueueSize>24)await new Promise(res=>{const f=()=>{if(enc.encodeQueueSize<=12){enc.removeEventListener("dequeue",f);res();}};enc.addEventListener("dequeue",f);setTimeout(()=>{enc.removeEventListener("dequeue",f);res();},50);});
-    if(performance.now()-lastY>100){lastY=performance.now();prog(i/n);if(OUT!==PREV&&performance.now()-lastP>500){lastP=performance.now();PREV.ctx.drawImage(OUT.cv,0,0,W,H);}if(i>fps*5){const el=(performance.now()-t0)/1000,left=el/i*(n-i);$("msg").textContent+=` · mancano ~${Math.ceil(left/60)} min`;}await yieldNow();}
+    enc.encode(vf,{keyFrame:i%(fps*2)===0});vf.close();DG.r+=q1-q;DG.f+=performance.now()-q1;DG.n++;
+    if(enc.encodeQueueSize>24){const w0=performance.now();await new Promise(res=>{const f=()=>{if(enc.encodeQueueSize<=12){enc.removeEventListener("dequeue",f);res();}};enc.addEventListener("dequeue",f);setTimeout(()=>{enc.removeEventListener("dequeue",f);res();},50);});DG.w+=performance.now()-w0;}
+    if(performance.now()-lastY>100){lastY=performance.now();prog(i/n);if(i)diag(i);if(OUT!==PREV&&performance.now()-lastP>500){lastP=performance.now();PREV.ctx.drawImage(OUT.cv,0,0,W,H);}if(i>fps*5){const el=(performance.now()-t0)/1000,left=el/i*(n-i);$("msg").textContent+=` · mancano ~${Math.ceil(left/60)} min`;}await yieldNow();}
   }
   await enc.flush();muxer.finalize();
   }finally{exporting=false;releaseAwake();}
@@ -1154,7 +1159,7 @@ $("go").onclick=async()=>{
     if(IMG.on&&tainted()){IMG.on=false;FC.clear();fcPix=0;if(OUT===PREV)cv.width=cv.width;else{const xc=document.createElement("canvas");xc.width=OUT.cv.width;xc.height=OUT.cv.height;OUT={cv:xc,ctx:xc.getContext("2d",{alpha:false})};}invalidate();note+=" Le immagini non sono esportabili (canvas protetto): video con carte testuali.";}
     const pc=await pickCodec(fps,want,bpp);
     if(pc){if(pc.kind!==want)note+=` (${want.toUpperCase()} non supportato da questo browser, uso ${pc.kind.toUpperCase()})`;blob=await encodeWebCodecs(pc,fps,prog);ext=pc.kind;}
-    else{$("msg").textContent="WebCodecs non disponibile: registrazione in tempo reale...";if(OUT!==PREV){cv.width=even(W*SC);cv.height=even(H*SC);OUT=PREV;invalidate();}blob=await encodeRecorder(fps,prog,Math.round(cv.width*cv.height*fps*bpp));ext="webm";if(want!=="webm")note+=" (MP4 non disponibile qui, uso WebM)";}
+    else{$("msg").textContent="WebCodecs non disponibile: registrazione in tempo reale...";$("diag").textContent="Encoder: MediaRecorder (tempo reale, nessun encoder WebCodecs compatibile)";if(OUT!==PREV){cv.width=even(W*SC);cv.height=even(H*SC);OUT=PREV;invalidate();}blob=await encodeRecorder(fps,prog,Math.round(cv.width*cv.height*fps*bpp));ext="webm";if(want!=="webm")note+=" (MP4 non disponibile qui, uso WebM)";}
     const url=URL.createObjectURL(blob),name=`endstep-replay-${OUT.cv.height}p${fps}.${ext}`;
     $("vid").src=url;$("out").hidden=false;
     const dl=await getDownloads(),sv=$("save"),a=$("dl");
