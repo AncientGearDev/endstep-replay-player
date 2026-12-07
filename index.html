@@ -296,8 +296,8 @@ function releaseAwake(){try{wakeLock&&wakeLock.release();}catch(e){}wakeLock=nul
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake();});
 const waitVisible=()=>document.hidden?new Promise(r=>{const f=()=>{if(!document.hidden){document.removeEventListener("visibilitychange",f);r();}};document.addEventListener("visibilitychange",f);}):null;
 function setSt(t,warn){const e=$("imgst");e.textContent=t;e.className=warn?"warn":"";}
-const lsGet=k=>{try{return JSON.parse(localStorage.getItem("es.sc1:"+k));}catch(e){return null;}};
-const lsSet=(k,v)=>{try{localStorage.setItem("es.sc1:"+k,JSON.stringify(v));}catch(e){}};
+const lsGet=k=>{try{return JSON.parse(localStorage.getItem("es.sc2:"+k));}catch(e){return null;}};
+const lsSet=(k,v)=>{try{localStorage.setItem("es.sc2:"+k,JSON.stringify(v));}catch(e){}};
 function faceInfo(card){
   const fc=card.card_faces&&card.card_faces[0],uris=card.image_uris||(fc&&fc.image_uris);
   if(!uris)return null;
@@ -307,6 +307,18 @@ function faceInfo(card){
 async function postCollection(ids){
   for(let a=0;a<3;a++){
     const r=await fetch("https://api.scryfall.com/cards/collection",{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({identifiers:ids})});
+    if(r.status===429){await sleep(1500);continue;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  }
+  throw new Error("troppe richieste");
+}
+// nome normalizzato: apostrofi/accenti uniformi, niente suffisso "Token", solo il fronte di "A // B"
+const normName=n=>String(n||"").normalize("NFKC").replace(/[\u2018\u2019\u02bc`]/g,"'").replace(/[\u201c\u201d]/g,'"').split(/\s*\/\/?\s*(?=\S)/)[0].replace(/\s+token$/i,"").replace(/\s+/g," ").trim();
+async function getNamed(name){
+  for(let a=0;a<3;a++){
+    const r=await fetch("https://api.scryfall.com/cards/named?fuzzy="+encodeURIComponent(name),{headers:{"Accept":"application/json"}});
+    if(r.status===404)return null;
     if(r.status===429){await sleep(1500);continue;}
     if(!r.ok)throw new Error("HTTP "+r.status);
     return r.json();
@@ -338,7 +350,7 @@ async function startImages(){
   const lookup=new Map();
   const fold=data=>{for(const cd of data){const fi=faceInfo(cd);if(!fi)continue;
     const full=cd.name.toLowerCase(),fr=full.split(" // ")[0];
-    lookup.set("n:"+full,fi);lookup.set("n:"+fr,fi);lookup.set("s:"+cd.set+"/"+cd.collector_number,fi);}};
+    lookup.set("n:"+full,fi);lookup.set("n:"+fr,fi);lookup.set("n:"+normName(cd.name).toLowerCase(),fi);lookup.set("s:"+cd.set+"/"+cd.collector_number,fi);}};
   // passo 1: set+numero oppure nome; passo 2: per i non trovati, solo nome
   let pending=todo.map(u=>({u,byName:!u.sk}));
   for(let pass=0;pass<2&&pending.length&&!netFail;pass++){
@@ -347,21 +359,30 @@ async function startImages(){
       if(run!==IMG.run)return;
       const chunk=pending.slice(i,i+75);
       try{
-        const ids=chunk.map(x=>x.byName?{name:x.u.name}:{set:x.u.set.toLowerCase(),collector_number:String(x.u.cn)});
+        const ids=chunk.map(x=>x.byName?{name:normName(x.u.name)}:{set:x.u.set.toLowerCase(),collector_number:String(x.u.cn)});
         const j=await postCollection(ids);fold(j.data||[]);
-        for(const x of chunk){const fi=lookup.get(x.byName?"n:"+x.u.nk:"s:"+x.u.sk)||lookup.get("n:"+x.u.nk);
+        for(const x of chunk){const fi=lookup.get(x.byName?"n:"+x.u.nk:"s:"+x.u.sk)||lookup.get("n:"+x.u.nk)||lookup.get("n:"+normName(x.u.name).toLowerCase());
           if(fi){resolved.set(x.u.k,fi);lsSet(x.u.k,fi);}else if(!x.byName)next.push({u:x.u,byName:true});}
       }catch(e){netFail++;break;}
       await sleep(110);
     }
     pending=next;
   }
+  // passo 3: per le carte ancora senza immagine, ricerca fuzzy e poi ricerca esatta anche tra le stampe speciali
+  for(const u of todo){
+    if(run!==IMG.run)return;if(netFail||resolved.has(u.k))continue;
+    const nn=normName(u.name);let fi=null;
+    try{const cd=await getNamed(nn);fi=cd&&faceInfo(cd);await sleep(110);
+      if(!fi){const j=await searchTok(`!"${nn.replace(/"/g,"")}"`);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;await sleep(110);}
+    }catch(e){netFail++;break;}
+    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}
+  }
   // token: ricerca per nome (la collection non li trova bene), una richiesta alla volta, >=110 ms tra l'una e l'altra
   for(const u of tokTodo){
     if(run!==IMG.run)return;if(netFail)break;
-    const pt=u.cr&&u.p!=null&&u.t!=null?` pow=${u.p} tou=${u.t}`:"",cs=[...new Set(u.col.replace(/[^WUBRG]/g,""))].join("").toLowerCase(),col=` c${cs.length?"="+cs:":c"}`,nm=` !"${u.name.replace(/"/g,"")}"`;
+    const pt=u.cr&&u.p!=null&&u.t!=null?` pow=${u.p} tou=${u.t}`:"",cs=[...new Set(u.col.replace(/[^WUBRG]/g,""))].join("").toLowerCase(),col=` c${cs.length?"="+cs:":c"}`,bare=u.name.replace(/"/g,"").replace(/\s+token$/i,"").trim(),nm=` !"${bare}"`,st=(u.sub||bare).split(/\s+/).filter(Boolean).map(x=>` t:${x.toLowerCase()}`).join("");
     let fi=null;
-    for(const q of [`t:token${nm}${pt}${col}`,`t:token${nm}${col}`,`t:token${nm}`]){
+    for(const q of [`t:token${nm}${pt}${col}`,`t:token${nm}${col}`,`t:token${nm}`,`t:token${st}${pt}${col}`,`t:token${st}`,`t:token "${bare}"`]){
       try{const j=await searchTok(q);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;}catch(e){netFail++;break;}
       await sleep(110);if(fi)break;
     }
@@ -381,7 +402,7 @@ async function startImages(){
   if(run!==IMG.run)return;
   IMG.state="ready";IMG.avail=IMG.map.size>0;
   if(!IMG.avail){IMG.on=false;$("useimg").checked=false;$("useimg").disabled=true;setSt("Immagini non disponibili: uso le carte testuali.",true);}
-  else{IMG.on=$("useimg").checked;setSt(`Immagini carte: ${IMG.map.size}/${IMG.total}`+(fails||resolved.size<list.length?" (alcune carte restano testuali)":""));}
+  else{IMG.on=$("useimg").checked;{const miss=list.filter(u=>!IMG.map.has(u.k)).map(u=>u.name);setSt(`Immagini carte: ${IMG.map.size}/${IMG.total}`+(miss.length?` · senza immagine: ${miss.slice(0,8).join(", ")}${miss.length>8?"…":""}`:""));}}
   show(pos);
 }
 function imgOf(c){
