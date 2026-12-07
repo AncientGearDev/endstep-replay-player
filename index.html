@@ -33,6 +33,10 @@ button.main{background:var(--gold);color:light-dark(#fff,#0a0806);font-weight:60
 progress{width:min(260px,100%);accent-color:#c8962e}
 #msg,#imgst{color:var(--muted)}#dur{font-weight:600;color:var(--gold)}
 #imgst.warn{color:#d6803a}
+#ldov{position:absolute;left:0;right:0;bottom:0;padding:10px 12px;background:rgba(10,8,6,.82);color:#f3e9b0;pointer-events:none;text-align:center}
+#ldov progress{display:block;margin:6px auto 0;width:min(420px,80%)}
+#ldx{display:inline-flex;align-items:center;gap:8px;color:#d6a640}
+#ldx progress{width:120px}
 video{max-width:100%;border-radius:8px}
 @media (max-width:640px){body{padding:8px}.row{gap:4px 12px}select{max-width:100%}#out a{display:inline-block;padding:10px 0}}
 </style>
@@ -45,6 +49,7 @@ video{max-width:100%;border-radius:8px}
 <div id="stage">
  <div id="view">
   <canvas id="cv" width="1920" height="1080"></canvas>
+  <div id="ldov" hidden><div><b id="ldt">Attesa caricamento carte…</b><progress id="ldp" value="0" max="1"></progress></div></div>
   <div id="fsbar"><button class="pl" type="button">&#9654;</button><input id="seek2" type="range" min="0" max="1000" value="0"><span id="tm2">0:00</span><button id="fsx" type="button">&#10005; Esci</button></div>
  </div>
  <div class="row">
@@ -66,11 +71,13 @@ video{max-width:100%;border-radius:8px}
   <label>Risoluzione <select id="res"><option value="0.6667">720p</option><option value="1" selected>1080p</option><option value="1.3333">1440p</option><option value="2">4K</option></select></label>
   <label>Qualit&agrave; <select id="qual"><option value="0.03" data-q="34">Bassa (file piccolo)</option><option value="0.05" data-q="29">Media</option><option value="0.09" data-q="25" selected>Alta</option><option value="0.16" data-q="21">Massima</option></select></label>
   <label>Formato <select id="fmt"><option value="mp4" selected>MP4 (H.264)</option><option value="webm">WebM (VP9)</option></select></label>
+  <small id="fmthint" style="flex-basis:100%;color:var(--muted)"></small>
   <label title="Durante la creazione disegna su un canvas nascosto e l'anteprima resta ferma fino alla fine: piu' veloce"><input type="checkbox" id="fast" checked> Velocit&agrave; massima</label>
   <span>Durata video: <span id="dur">-</span></span>
  </div>
  <div class="row">
   <button id="go" class="main" type="button">Crea video</button>
+  <span id="ldx" hidden><span id="ldxt"></span><progress id="ldxp" value="0" max="1"></progress></span>
   <progress id="prog" value="0" max="1" hidden></progress>
   <span id="msg"></span>
   <small id="diag" style="flex-basis:100%;opacity:.7;user-select:all"></small>
@@ -1066,7 +1073,14 @@ async function keepAwake(){try{if(exporting&&navigator.wakeLock&&!document.hidde
 function releaseAwake(){try{wakeLock&&wakeLock.release();}catch(e){}wakeLock=null;}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake();});
 const waitVisible=()=>document.hidden?new Promise(r=>{const f=()=>{if(!document.hidden){document.removeEventListener("visibilitychange",f);r();}};document.addEventListener("visibilitychange",f);}):null;
-function setSt(t,warn){const e=$("imgst");e.textContent=t;e.className=warn?"warn":"";}
+let expBusy=false;
+function ldUpdate(){
+  const ld=IMG.state==="loading",tx=`Attesa caricamento carte ${IMG.done}/${IMG.total}…`,v=IMG.total?IMG.done/IMG.total:0;
+  $("ldov").hidden=!ld;$("ldt").textContent=tx;$("ldp").value=v;
+  $("ldx").hidden=!(ld||IMG.state==="fail"||(IMG.state==="ready"&&!IMG.avail&&IMG.total>0));
+  $("ldxt").textContent=ld?tx:"Carte non caricate: il video avrà carte testuali.";$("ldxp").hidden=!ld;$("ldxp").value=v;
+  $("go").disabled=expBusy||ld;}
+function setSt(t,warn){const e=$("imgst");e.textContent=t;e.className=warn?"warn":"";ldUpdate();}
 const lsGet=k=>{try{return JSON.parse(localStorage.getItem("es.sc2:"+k));}catch(e){return null;}};
 const lsSet=(k,v)=>{try{localStorage.setItem("es.sc2:"+k,JSON.stringify(v));}catch(e){}};
 function faceInfo(card){
@@ -1207,25 +1221,42 @@ dz.addEventListener("drop",e=>{const f0=e.dataTransfer.files[0];if(f0)loadUI(f0)
 function loadScript(src){return new Promise((res,rej)=>{const s=document.createElement("script");s.src=src;s.onload=res;s.onerror=()=>rej(new Error("libreria non caricata"));document.head.appendChild(s);});}
 const LIB={mp4:"https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.js",webm:"https://cdn.jsdelivr.net/npm/webm-muxer@5.0.2/build/webm-muxer.js"};
 const even=x=>Math.round(x/2)*2;
-// qual={bpp,q}: q = quantizzatore H.264 (0-51), per VP9 scalato su 0-63. Ordine: hw+qualita' costante, hw+variabile, sw+costante, sw+variabile
+// formati: id -> [contenitore, famiglia]. Ordine di ripiego: scelto, MP4 H.264, WebM VP9
+const FMTS={mp4:["mp4","avc"],webm:["webm","vp9"],hevc:["mp4","hevc"],av1:["mp4","av1"],av1webm:["webm","av1"]};
+function codecList(id,w,h){
+  const px=w*h,out=[],kind=FMTS[id][0];
+  if(id==="mp4"){for(const pr of ["64","4d","42"])for(const lv of ["34","33","2a","28"])out.push(["mp4","avc1."+pr+"00"+lv,"avc"]);}
+  else if(id==="webm"){out.push(["webm","vp09.00.51.08","V_VP9"],["webm","vp09.00.40.08","V_VP9"],["webm","vp8","V_VP8"]);}
+  else if(id==="hevc"){const L=["L120","L123","L153"],i=px<=1280*720*1.01?0:px<=1920*1088*1.01?1:2;for(const l of L.slice(i))out.push(["mp4","hvc1.1.6."+l+".B0","hevc"]);}
+  else{const L=["05M","08M","12M"],i=px<=1280*720*1.01?0:px<=1920*1088*1.01?1:2;for(const l of L.slice(i))out.push([kind,"av01.0."+l+".08",kind==="mp4"?"av1":"V_AV1"]);}
+  return out;
+}
+// qual={bpp,q}: q = quantizzatore H.264 (0-51), scalato su 0-63 per VP9/AV1. Ordine: hw+qualita' costante, hw+variabile, sw+costante, sw+variabile
+async function tryCodec(id,hw,mode,w,h,fps,qual,vbr,only){
+  const base={width:w,height:h,framerate:fps};
+  for(const lat of ["quality","realtime"])for(const [kind,codec,mc] of codecList(id,w,h)){
+    if(mode==="quantizer"&&mc==="V_VP8")continue;
+    const cfg={...base,codec,hardwareAcceleration:hw,latencyMode:lat,bitrateMode:mode};if(mc==="avc")cfg.avc={format:"avc"};if(mc==="hevc")cfg.hevc={format:"hevc"};
+    let qopt=null,rate;
+    if(mode==="variable"){cfg.bitrate=vbr;rate=`bitrate variabile ${(vbr/1e6).toFixed(2)} Mbit/s target`;}
+    else{const q=mc==="avc"||mc==="hevc"?qual.q:Math.round(qual.q*63/51);qopt=mc==="avc"?{avc:{quantizer:q}}:mc==="hevc"?{hevc:{quantizer:q}}:mc==="av1"||mc==="V_AV1"?{av1:{quantizer:q}}:{vp9:{quantizer:q}};rate=`qualità costante Q=${q}`;}
+    try{const r=await VideoEncoder.isConfigSupported(cfg);if(r.supported)return{kind,mc,w,h,cfg,qopt,rate,mode,fmt:id,hw:hw==="prefer-hardware",skipKey:hw+"|"+mode,alt:null};}catch(e){}
+  }
+  return null;
+}
 async function pickCodec(fps,want,qual,skip){
   if(!window.VideoEncoder)return null;
   skip=skip||new Set();
-  const w=even(W*SC),h=even(H*SC),base={width:w,height:h,framerate:fps},vbr=Math.round(w*h*fps*qual.bpp);
-  // profili H.264 High/Main/Baseline (i chip dei telefoni spesso hanno solo Main/Baseline), livelli 5.2/5.1/4.2/4.0
-  const avc=[];for(const pr of ["64","4d","42"])for(const lv of ["34","33","2a","28"])avc.push(["mp4","avc1."+pr+"00"+lv,"avc"]);
-  const all=[...avc,["webm","vp09.00.51.08","V_VP9"],["webm","vp09.00.40.08","V_VP9"],["webm","vp8","V_VP8"]];
-  const fmts=[want,...["mp4","webm"].filter(k=>k!==want)];
-  for(const hw of ["prefer-hardware","no-preference"])for(const kind of fmts)for(const mode of ["quantizer","variable"]){
+  const w=even(W*SC),h=even(H*SC),vbr=Math.round(w*h*fps*qual.bpp);
+  const ids=[want,...["mp4","webm"].filter(k=>k!==want)];
+  for(const id of ids)for(const hw of ["prefer-hardware","no-preference"])for(const mode of ["quantizer","variable"]){
     if(skip.has(hw+"|"+mode)||(window.ES&&ES.expRate&&ES.expRate!==mode))continue;
-    for(const lat of ["quality","realtime"])for(const [kd,codec,mc] of all.filter(c=>c[0]===kind)){
-      if(mode==="quantizer"&&mc==="V_VP8")continue;
-      const cfg={...base,codec,hardwareAcceleration:hw,latencyMode:lat,bitrateMode:mode};if(kind==="mp4")cfg.avc={format:"avc"};
-      let qopt=null,rate;
-      if(mode==="variable"){cfg.bitrate=vbr;rate=`bitrate variabile ${(vbr/1e6).toFixed(2)} Mbit/s target`;}
-      else{const q=mc==="avc"?qual.q:Math.round(qual.q*63/51);qopt=mc==="avc"?{avc:{quantizer:q}}:{vp9:{quantizer:q}};rate=`qualità costante Q=${q}`;}
-      try{const r=await VideoEncoder.isConfigSupported(cfg);if(r.supported)return{kind,mc,w,h,cfg,qopt,rate,mode,hw:hw==="prefer-hardware",skipKey:hw+"|"+mode};}catch(e){}
-    }
+    const pc=await tryCodec(id,hw,mode,w,h,fps,qual,vbr);if(!pc)continue;
+    // alternativa software vera (stessa famiglia) per la gara hardware/software
+    if(pc.hw){for(const m2 of [mode,mode==="quantizer"?"variable":"quantizer"]){if(window.ES&&ES.expRate&&ES.expRate!==m2)continue;const a=await tryCodec(id,"prefer-software",m2,w,h,fps,qual,vbr);if(a){a.hw=false;pc.alt=a;break;}}}
+    else if(window.ES&&ES.expFake){const f=ES.expFake; // test: la config software viene marcata hardware con un ritardo per fotogramma
+      pc.alt={...pc,hw:true,dbgDelay:f.hwDelay||0,alt:null,fake:true};pc.dbgDelay=f.swDelay||0;}
+    return pc;
   }
   return null;
 }
@@ -1418,7 +1449,7 @@ const psnrOf=(a,b)=>{let se=0;const A=new Uint8Array(a),B=new Uint8Array(b),n=A.
 async function encodeRW(pc,fps,prog){
   if(!window.Worker||!window.OffscreenCanvas||!window.VideoFrame||!window.createImageBitmap)throw new Error("disegno nei worker non disponibile");
   await loadScript(LIB[pc.kind]);
-  const n=Math.ceil(S.total/1000*fps),G=fps*2,nC=Math.ceil(n/G),LOOK=24,hc=navigator.hardwareConcurrency||2;
+  const n=Math.ceil(S.total/1000*fps),GS=fps*2,nC=Math.ceil(n/GS),LOOK=24,hc=navigator.hardwareConcurrency||2;
   const imgs=[],toClose=[];let imgBytes=0;
   try{
   if(IMG.on)for(const [k,e] of IMG.map){const im=await createImageBitmap(e.im),imb=e.imb?await createImageBitmap(e.imb):null;toClose.push(im);if(imb)toClose.push(imb);
@@ -1426,12 +1457,16 @@ async function encodeRW(pc,fps,prog){
   // memoria: stima per worker = immagini + replay + cache facce + frame; budget ~35% della RAM dichiarata
   const est=imgBytes*2.4+S.rawText.length*6+8e7+pc.w*pc.h*4*4,budget=(navigator.deviceMemory||4)*0.35e9;
   let cap=Math.max(1,Math.min(hc,8,nC,Math.floor(budget/est))),cap0=cap;
-  const chunks=[];for(let c=0;c<nC;c++)chunks.push({c,a:c*G,b:Math.min(n,(c+1)*G),out:[],got:0,bytes:0,done:false,w:null});
+  const chunks=[];for(let c=0;c<nC;c++)chunks.push({c,a:c*GS,b:Math.min(n,(c+1)*GS),out:[],got:0,bytes:0,done:false,w:null});
   const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
   const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
   const url=URL.createObjectURL(new Blob([document.getElementById("rcode").textContent,"\n",RWSRC],{type:"text/javascript"}));
   const pool=[],redo=[],hist={path:[],notes:[],max:0},smp=[],ST={r:0,w:0,n:0};
-  let nextNew=0,nextMux=0,firstC=true,ref=null,seq=0,err=null,wake=null,rcv=0,bytes=0,nch=0,probe=null,blockedUntil=0,backoff=20000,lastChange=0,lastS=0,lastY=0,vtxt="";
+  let nextNew=0,nextMux=0,firstC=true,seq=0,err=null,wake=null,rcv=0,lost=0,bytes=0,nch=0,probe=null,blockedUntil=0,backoff=20000,lastChange=0,lastS=0,lastY=0,vtxt="",raceTxt="",settled=true,newGen=-1,genC=0;
+  // gara hardware/software: tutti i blocchi di un file devono avere la stessa configurazione, quindi si misura prima e poi si sceglie
+  const gcfg=pc.hw?{hw:pc,sw:pc.alt}:{sw:pc,hw:pc.alt},refs={};let G=pc.hw?"hw":"sw",race=null;
+  const nhw=Math.min(2,cap),nsw=Math.max(1,Math.min(cap,hc-1,6));
+  if(gcfg.hw&&gcfg.sw&&nC>=8&&!(window.ES&&ES.expRace===false))race={g:"hw",gen:0,t0:performance.now(),tAll:0,res:{},lastWhy:""};
   const dbg=window.ES&&ES.expRWdbg||{};
   const wk=()=>{if(wake){const f=wake;wake=null;f();}};
   const waitMsg=()=>new Promise(r=>{wake=r;setTimeout(wk,100);});
@@ -1441,17 +1476,18 @@ async function encodeRW(pc,fps,prog){
   const rate=from=>{const c=smp[smp.length-1];if(!c)return null;const s=smp.find(x=>x.t>=from);if(!s||c.t-s.t<500)return null;return{fps:(c.n-s.n)/(c.t-s.t)*1000};};
   const drop=(sg,why)=>{
     if(sg.st==="dead")return;sg.st="dead";try{sg.w.terminate();}catch(e){}
-    for(const ch of sg.pend){ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);}sg.pend.clear();if(sg.res){sg.res(false);sg.res=null;}
+    for(const ch of sg.pend){lost+=ch.got;ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);}sg.pend.clear();if(sg.res){sg.res(false);sg.res=null;}
     if(why){note(`worker ${sg.id+1} errore: ${why}`);cap=Math.min(cap,Math.max(1,act()));lastChange=performance.now();
       if(probe&&probe.sg===sg){probe=null;blockedUntil=performance.now()+backoff;}
-      if(!alive().length)err=err||new Error(why);}
+      if(!alive().length){if(race&&race.g==="hw")race.lastWhy=why;else err=err||new Error(why);}}
     wk();};
-  const pump=()=>{while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
+  const resetCh=ch=>{lost+=ch.got;ch.done=false;ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);};
+  const pump=()=>{if(race||!settled)return;const ref=refs[G];while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
     for(const c of ch.out){muxer.addVideoChunk(new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data}),firstC?{decoderConfig:ref||undefined}:undefined);firstC=false;}
     bytes+=ch.bytes;nch+=ch.out.length;ch.out=null;nextMux++;}};
   const pms=[Math.min(1200,S.total-1),S.total*0.4,S.total*0.7,Math.max(0,S.total-1500)];
-  const spawn=isFirst=>{
-    const sg={id:seq++,w:null,st:"start",pend:new Set(),t0:performance.now(),tReady:0,res:null};
+  const spawn=(isFirst,g,gen)=>{g=g||G;
+    const sg={id:seq++,g,pc:gcfg[g],gen:gen===undefined?genC:gen,w:null,st:"start",pend:new Set(),t0:performance.now(),tReady:0,res:null};
     try{sg.w=new Worker(url);}catch(e){note("creazione worker fallita");cap=Math.min(cap,Math.max(1,act()));sg.st="dead";pool.push(sg);return sg;}
     sg.ready=new Promise(r=>{sg.res=r;});
     sg.w.onerror=e=>drop(sg,"worker: "+(e.message||"errore"));
@@ -1463,12 +1499,16 @@ async function encodeRW(pc,fps,prog){
           for(let k=0;k<m.probe.length;k++){invalidate();renderAt(pms[k]);const d=OUT.ctx.getImageData(0,0,OUT.cv.width,OUT.cv.height).data;worst=Math.min(worst,psnrOf(d.buffer,m.probe[k]));}
           invalidate();vtxt=worst===Infinity?"verifica worker/main: pixel identici":`verifica worker/main: PSNR ${worst.toFixed(1)} dB`;PIPE.psnr=worst;
           if(worst<40){err=new Error("disegno del worker diverso dal main thread ("+vtxt+")");drop(sg);wk();return;}}
-        if(sg.st==="start")sg.st="on";sg.tReady=performance.now();if(sg.res){sg.res(true);sg.res=null;}wk();}
+        vdone=true;if(sg.st==="start")sg.st="on";sg.tReady=performance.now();if(sg.res){sg.res(true);sg.res=null;}wk();}
       else if(m.t==="st"){ST.r+=m.r;ST.w+=m.w;ST.n+=m.n;}
       else if(m.t==="c"){
-        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;
-          if(!ref)ref={...m.dc,description:d};else if(!sameBytes(ref.description,d)){drop(sg,"avcC diverso dal primo encoder");return;}}
-        const ci=Math.floor(Math.round(m.ts*fps/1e6)/G),ch=chunks[ci];if(!ch||ch.done||ch.w!==sg)return;
+        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null,R0=refs[sg.g];
+          if(!R0)refs[sg.g]={...m.dc,description:d};
+          else if(!sameBytes(R0.description,d)){
+            if(!settled&&sg.gen===newGen){for(const c2 of chunks)if(c2.done&&c2.g===sg.g&&c2.gen!==sg.gen&&c2.c>=nextMux)resetCh(c2);refs[sg.g]={...m.dc,description:d};note("avcC diverso: scarto i blocchi della gara");}
+            else{drop(sg,"avcC diverso dal primo encoder");return;}}
+          if(!settled&&sg.gen===newGen){settled=true;pump();}}
+        const ci=Math.floor(Math.round(m.ts*fps/1e6)/GS),ch=chunks[ci];if(!ch||ch.done||ch.w!==sg)return;
         ch.out.push(m);ch.bytes+=m.data.byteLength;ch.got++;rcv++;
         if(ch.got===ch.b-ch.a){
           if(!ch.out.some(x=>x.ts===Math.round(ch.a*1e6/fps)&&x.type==="key")){drop(sg,"blocco senza keyframe");return;}
@@ -1476,20 +1516,42 @@ async function encodeRW(pc,fps,prog){
         wk();}
       else if(m.t==="err")drop(sg,"worker: "+m.msg);};
     pool.push(sg);hist.path.push(act()+alive().filter(s=>s.st==="start").length);hist.max=Math.max(hist.max,hist.path[hist.path.length-1]);
-    try{sg.w.postMessage({t:"init",text:S.rawText,opts:S.opts,showLog:S.showLog,SC,w:pc.w,h:pc.h,fps,on:IMG.on,imgs,cfg:pc.cfg,qopt:pc.qopt,probe:isFirst?pms:null,dbg:{...dbg,idx:sg.id}});}
+    try{sg.w.postMessage({t:"init",text:S.rawText,opts:S.opts,showLog:S.showLog,SC,w:pc.w,h:pc.h,fps,on:IMG.on,imgs,cfg:sg.pc.cfg,qopt:sg.pc.qopt,probe:isFirst?pms:null,dbg:{...dbg,idx:sg.id,delay:(dbg.delay||0)+(sg.pc.dbgDelay||0)}});}
     catch(e){drop(sg,"invio dati al worker: "+(e&&e.message||e));}
     return sg;};
   const take=()=>{if(redo.length){redo.sort((x,y)=>x-y);return chunks[redo.shift()];}
     if(nextNew<nC&&nextNew<nextMux+LOOK)return chunks[nextNew++];return null;};
-  const modeTxt=()=>`worker completi ${act()} (disegno+codifica), ${pc.hw?"hardware":"software"}`;
+  const modeTxt=()=>race?`gara hardware/software in corso: provo ${race.g=="hw"?"hardware":"software"} con ${act()} worker`:`worker completi ${act()} (disegno+codifica), ${pc.hw?"hardware":"software"}`;
   const histTxt=()=>hist.path.join("→")+(hist.notes.length?" ("+hist.notes.join(", ")+")":"");
-  const diag=fin=>{const el=(performance.now()-t0)/1000,fo=rcv/el,r=rate(performance.now()-2500),thr=r?r.fps:fo;
-    $("diag").textContent=`${modeTxt()} (max provati ${hist.max}, tetto ${cap0}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno+copia ${(ST.r/Math.max(1,ST.n)).toFixed(1)} ms/fotogramma nei worker, attesa encoder ${(ST.r+ST.w>0?ST.w/(ST.r+ST.w)*100:0).toFixed(0)}% · ${vtxt}`;};
+  const diag=fin=>{const el=(performance.now()-t0)/1000,fo=(rcv-lost)/el,r=rate(performance.now()-2500),thr=r?r.fps:fo;
+    const wf=ST.r+ST.w>0?ST.w/(ST.r+ST.w):0,sat=!race&&G==="hw"&&wf>0.5&&hc>act()+1&&gcfg.sw?" · nota: encoder hardware saturo con core liberi (hardware e software non si possono mescolare nello stesso file)":"";
+    $("diag").textContent=(raceTxt?raceTxt+" · ":"")+`${modeTxt()} (max provati ${hist.max}, tetto ${cap0}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno+copia ${(ST.r/Math.max(1,ST.n)).toFixed(1)} ms/fotogramma nei worker, attesa encoder ${(ST.r+ST.w>0?ST.w/(ST.r+ST.w)*100:0).toFixed(0)}% · ${vtxt}${sat}`;};
+  let vdone=false;
+  const raceStep=now=>{
+    const R=race,ws=pool.filter(s=>s.g===R.g&&s.gen===R.gen),live=ws.filter(s=>s.st!=="dead");
+    const fin=v=>{R.res[R.g]=v;for(const sg of live)drop(sg);
+      if(R.g==="hw"){if(!v){cap=cap0;}R.g="sw";R.gen=++genC;R.tAll=0;R.t0=now;for(let k=0;k<nsw;k++)spawn(!vdone&&k===0,"sw",R.gen);}
+      else decide(now);};
+    if(!R.tAll){if(live.length&&live.every(s=>s.st==="on"))R.tAll=now;else if(!live.length||now-R.t0>45000)fin(0);return;}
+    if(!live.length){fin(0);return;}
+    if(now-R.tAll>=4200){const r=rate(R.tAll+1200);fin(r?r.fps:0);}};
+  const decide=now=>{
+    const h=race.res.hw||0,sw=race.res.sw||0;
+    if(!h&&!sw){err=err||new Error(race.lastWhy||"nessun encoder ha funzionato");race=null;return;}
+    const win=h&&h>=sw*0.95?"hw":"sw";
+    raceTxt=`gara: hardware ${h.toFixed(1)} fps vs software ${sw.toFixed(1)} fps → scelto ${win==="hw"?"hardware":"software"}`;
+    for(const ch of chunks)if(ch.done&&ch.g!==win&&ch.c>=nextMux)resetCh(ch);
+    for(const sg of pool)if(sg.g!==win&&sg.st!=="dead")drop(sg);
+    G=win;pc=gcfg[win];race=null;
+    if(!pool.some(s=>s.g===win&&s.st!=="dead")){newGen=++genC;settled=!refs[win];for(let k=0;k<(win==="hw"?nhw:nsw);k++)spawn(false,win,newGen);}
+    hist.path=[alive().length];hist.max=hist.path[0];hist.notes=[];lastChange=now;blockedUntil=0;backoff=20000;pump();wk();};
   const ctl=()=>{
     const now=performance.now();if(now-lastS<250)return;lastS=now;
     smp.push({t:now,n:rcv});while(smp.length>40)smp.shift();
     for(const s of pool)if(s.st==="start"&&now-s.t0>40000)drop(s,"worker non avviato");
     if(err)return;
+    if(race){raceStep(now);return;}
+    if(!settled)return;
     if(probe){const sg=probe.sg;
       if(sg.st==="on"&&now-sg.tReady>=4500){const r=rate(sg.tReady+1500);
         if(r&&r.fps>probe.base*1.08){note(`${act()} tenuto`);backoff=20000;}
@@ -1503,30 +1565,45 @@ async function encodeRW(pc,fps,prog){
       if(r){const sg=spawn(false);probe={sg,base:r.fps};}}};
   exporting=true;keepAwake();
   try{
-    const first=spawn(true);if(cap>1)spawn(false);
+    const g0=race?"hw":G,k0=race?nhw:(cap>1?2:1),first=spawn(true,g0);for(let k=1;k<k0;k++)spawn(false,g0);
     await Promise.race([first.ready,new Promise((_,rej)=>setTimeout(()=>rej(new Error("worker non avviato")),40000))]);
-    if(first.st==="dead")throw err||new Error("worker non avviato");
+    if(first.st==="dead"&&!race)throw err||new Error("worker non avviato");
     if(err)throw err;
     lastChange=performance.now();
     while(nextMux<nC){
       if(err)throw err;
       ctl();
       for(const sg of pool){
-        if(sg.st==="on")while(sg.pend.size<2){const ch=take();if(!ch)break;ch.w=sg;sg.pend.add(ch);sg.w.postMessage({t:"chunk",c:ch.c,a:ch.a,b:ch.b});}
+        if(sg.st==="on")while(sg.pend.size<2){const ch=take();if(!ch)break;ch.w=sg;ch.g=sg.g;ch.gen=sg.gen;sg.pend.add(ch);sg.w.postMessage({t:"chunk",c:ch.c,a:ch.a,b:ch.b});}
         else if(sg.st==="ret"&&!sg.pend.size)drop(sg);}
       const now=performance.now();
-      if(now-lastY>100){lastY=now;prog(Math.min(1,rcv/n));if(rcv>1)diag(false);}
+      if(now-lastY>100){lastY=now;prog(Math.min(1,Math.max(0,rcv-lost)/n));if(rcv>1)diag(false);}
       if(!alive().length)throw err||new Error("nessun worker attivo");
       await waitMsg();
     }
     if(err)throw err;
     muxer.finalize();diag(true);
-    PIPE.mode=modeTxt();PIPE.hist=histTxt();PIPE.max=hist.max;PIPE.rw=true;
+    PIPE.mode=modeTxt();PIPE.race=raceTxt;PIPE.fmt=pc.fmt;PIPE.hist=histTxt();PIPE.max=hist.max;PIPE.rw=true;
     return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
   }
   finally{exporting=false;releaseAwake();for(const sg of pool){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
   }finally{for(const b of toClose){try{b.close();}catch(e){}}}
 }
+
+// formati piu' compressi: compaiono solo se il browser li sa codificare (prova a 1280x720, hardware o software)
+const FHINT={mp4:"",webm:"",hevc:"HEVC: file circa 30-40% più piccolo dell'H.264 a parità di qualità; si apre sulla maggior parte dei telefoni, iPhone, Windows/Mac recenti, ma non in tutti i browser.",
+ av1:"AV1: file circa 40-50% più piccolo; si apre su telefoni e PC recenti e su YouTube; la codifica può essere lenta se c'è solo l'encoder software.",
+ av1webm:"AV1: file circa 40-50% più piccolo; si apre su telefoni e PC recenti e su YouTube; la codifica può essere lenta se c'è solo l'encoder software."};
+(async()=>{
+  if(!window.VideoEncoder)return;
+  const base={width:1280,height:720,framerate:30,bitrate:4e6};
+  const defs=[["hevc","MP4 (H.265/HEVC)",{codec:"hvc1.1.6.L120.B0",hevc:{format:"hevc"}}],["av1","MP4 (AV1)",{codec:"av01.0.05M.08"}],["av1webm","WebM (AV1)",{codec:"av01.0.05M.08"}]];
+  for(const [id,lab,c] of defs){let ok=false;
+    for(const hw of ["prefer-hardware","prefer-software"]){try{if((await VideoEncoder.isConfigSupported({...base,...c,hardwareAcceleration:hw})).supported){ok=true;break;}}catch(e){}}
+    if(ok){const o=document.createElement("option");o.value=id;o.textContent=lab;$("fmt").appendChild(o);}}
+  window.FMT_OK=[...$("fmt").options].map(o=>o.value);
+})();
+$("fmt").onchange=()=>{$("fmthint").textContent=FHINT[$("fmt").value]||"";};
 const PIPE={};
 async function encodeRecorder(fps,prog,bps){ // tempo reale
   const mime=["video/webm;codecs=vp9","video/webm"].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
@@ -1541,7 +1618,7 @@ function tainted(){try{OUT.ctx.getImageData(0,0,1,1);return false;}catch(e){retu
 let dlCap;
 async function getDownloads(){if(dlCap===undefined){try{dlCap=(await window.claude?.use?.("downloads"))||null;}catch(e){dlCap=null;}}return dlCap;}
 $("go").onclick=async()=>{
-  if(!S.total)return;playing=false;plLabel();$("go").disabled=true;$("out").hidden=true;
+  if(!S.total||IMG.state==="loading")return;playing=false;plLabel();expBusy=true;ldUpdate();$("out").hidden=true;
   const fps=+$("fps").value,p=$("prog"),prog=x=>{p.value=x;$("msg").textContent=`Rendering ${Math.round(x*100)}%`;};
   p.hidden=false;let blob,ext,note="";
   const want=$("fmt").value,qsel=$("qual"),qual={bpp:+qsel.value,q:+qsel.selectedOptions[0].dataset.q||29},bpp=qual.bpp;
@@ -1556,7 +1633,7 @@ $("go").onclick=async()=>{
     const skip=new Set();let pc=null,whyAll="";
     for(let att=0;att<5;att++){
       pc=await pickCodec(fps,want,qual,skip);if(!pc)break;
-      if(pc.kind!==want)note=` (${want.toUpperCase()} non supportato da questo browser, uso ${pc.kind.toUpperCase()})`;
+      if(pc.fmt!==want)note=` (${$("fmt").selectedOptions[0].textContent} non ha funzionato qui, uso ${{mp4:"MP4 H.264",webm:"WebM VP9"}[pc.fmt]||pc.fmt})`;
       // modalita': auto = pipeline con encoder paralleli, poi worker singolo, poi percorso semplice (ogni errore scala al successivo)
       const em=window.ES&&ES.expMode||"auto",hc=navigator.hardwareConcurrency||2;
       const fx=window.ES&&ES.expK||0; // expK: pool fisso (test); altrimenti adattivo
@@ -1587,7 +1664,7 @@ $("go").onclick=async()=>{
     $("msg").textContent=`Fatto: ${(blob.size/1048576).toFixed(1)} MB${note}`;
   }catch(e){$("msg").textContent="Errore: "+(e&&e.message||e);}
   SC=1;OUT=PREV;cv.width=W;cv.height=H;invalidate();FC.clear();fcPix=0;IMG.on=$("useimg").checked&&IMG.avail;
-  p.hidden=true;$("go").disabled=false;show(pos);
+  p.hidden=true;expBusy=false;ldUpdate();show(pos);
 };
 
 // ---------- Registra scheda Endstep (solo desktop) ----------
