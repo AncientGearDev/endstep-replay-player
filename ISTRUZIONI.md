@@ -6,7 +6,7 @@ Apri: https://ancientgeardev.github.io/endstep-replay-player/
 
 1. Scarica da Endstep.cc il file `.esreplay.gz` e trascinalo nella pagina (o usa il selettore file).
 2. Imposta le opzioni di export:
-   - **Formato**: MP4 o WebM. **Risoluzione**: 720p-4K. **Qualità**. **FPS**: 24, 30 o 60.
+   - **Formato**: MP4 o WebM. **Risoluzione**: 720p-4K. **Qualità** (a qualità costante: il peso del file dipende dal contenuto e dal dispositivo, non è un valore fisso). **FPS**: 24, 30 o 60.
    - **Velocità**: 1x-8x.
    - **Comprimi i tempi morti** (oltre N s): taglia le attese lunghe.
    - **Velocità massima** (attiva di default): l'anteprima resta ferma durante l'export e tutta la potenza va al video.
@@ -22,7 +22,9 @@ Cosa si vede nel video:
 Note:
 - Il video si calcola fotogramma per fotogramma, più veloce del tempo reale. Usa l'encoder hardware se disponibile, altrimenti quello software; in caso di problemi passa automaticamente al ripiego.
 - Lo schermo resta acceso durante l'export. Se la pagina va in background o lo schermo si spegne, l'export va in **pausa** e riprende al ritorno (limite dei browser): su telefono/tablet lascia la pagina in primo piano.
-- Sotto la barra c'è la riga di **diagnostica** (encoder hardware/software, fotogrammi/s, "x tempo reale"). Se l'export è lento, copiala (testo selezionabile) e inviala.
+- **Qualità costante**: se l'encoder lo supporta, ogni fotogramma è codificato con un quantizzatore fisso (Bassa 34, Media 29, Alta 25, Massima 21 in H.264), quindi la qualità è uguale ovunque e il peso del file dipende dal contenuto (tavolo quasi fermo = file leggero). Se l'encoder (spesso quello hardware) non la supporta si usa un **bitrate variabile** con target ridotto (Bassa 0.03, Media 0.05, Alta 0.09, Massima 0.16 bit per pixel); lì encoder diversi possono dare file di peso molto diverso a parità di impostazioni. L'hardware ha comunque la precedenza sul software.
+- **Encoder paralleli**: si parte con fino a 4 encoder (core-1); se uno non si avvia o dà errore nei primi secondi, il video riparte con un encoder in meno, e in caso di errori più gravi passa ai ripiego (worker singolo, percorso semplice, poi altra modalità/encoder). Il file non risulta mai rotto.
+- Sotto la barra c'è la riga di **diagnostica**: modalità (hardware/software, numero di encoder e "K iniziale" con eventuali riduzioni), **modo di qualità** ("qualità costante Q=.." oppure "bitrate variabile X Mbit/s target"), **bitrate reale** medio finora e finale (Mbit/s), fotogrammi/s, "x tempo reale", tempi di disegno e **attesa encoder** (percentuale alta = il limite è l'encoder del dispositivo, di solito il collo di bottiglia sui telefoni). Se l'export è lento o il file ha un peso strano, copiala (testo selezionabile) e inviala.
 
 ## 2. Registrare la scheda Endstep (solo PC, Chrome/Edge)
 
