@@ -114,14 +114,11 @@ video{max-width:100%;border-radius:8px}
  </div>
 </section>
 </main>
-<script>
+<script type="text/plain" id="rcode">
 "use strict";
-const $=id=>document.getElementById(id);
-let SC=1;const W=1920,H=1080,cv=$("cv");
-// ---- pipeline di rendering: la scena viene registrata come lista di comandi; se e' identica a quella
-// del frame precedente non viene ridisegnata (il frame resta pixel-identico). Barra di avanzamento sempre live.
-const PREV={cv,ctx:cv.getContext("2d",{alpha:false})};let OUT=PREV,mainCtx=OUT.ctx,ctx=mainCtx;
-const mm=document.createElement("canvas").getContext("2d");
+let SC=1;const W=1920,H=1080;let OUT=null,mainCtx=null,ctx=null;
+const mkc=(w,h)=>typeof document!=="undefined"?Object.assign(document.createElement("canvas"),{width:w,height:h}):new OffscreenCanvas(w,h);
+const mm=mkc(1,1).getContext("2d");
 const OPS=["save","restore","translate","rotate","scale","setTransform","beginPath","moveTo","lineTo","quadraticCurveTo","arc","rect","roundRect","closePath","fill","stroke","clip","fillRect","fillText","drawImage","setLineDash"];
 const PROPS=["fillStyle","strokeStyle","lineWidth","globalAlpha","font","shadowColor","shadowBlur","shadowOffsetY","shadowOffsetX","textBaseline","textAlign","lineDashOffset"];
 class Rec{constructor(){this.o=[];this.fsv="#000";}
@@ -225,8 +222,8 @@ function prepare(){
   S.states=st;S.blk=bl;S.mj=mj;S.uniq=[...uniq.values()];S.uniqT=[...uniqT.values()];
 }
 const LABELS={};
-async function load(input){
-  const lines=(await toText(input)).split("\n").filter(l=>l.trim());
+function loadData(text){
+  const lines=text.split("\n").filter(l=>l.trim());
   const recs=lines.map(l=>JSON.parse(l));
   S.header=recs[0].format?recs.shift():{players:[],seat:0};
   S.recs=recs;S.seat=+(S.header.seat??0);
@@ -242,15 +239,9 @@ async function load(input){
     o.t0=k?o.t0:-1;o.t1=o.t1??last;
     o.i0=k?recs.findIndex(r=>r.t>=o.t0):0;
     o.i1=recs.reduce((a,r,i)=>r.t<=o.t1?i:a,o.i0);return o;});
-  buildTimeline();
-  const h=S.header;
-  $("info").textContent=`${(h.players||[]).map(p=>p.name).join(" vs ")} · ${h.formatId||""} · ${S.games.length} partite · ${recs.length} record`;
-  $("stage").style.display="grid";
-  renderAt(0);
-  startImages();
-  return{duration:S.total,games:S.games.length,records:recs.length,uniqueCards:S.uniq.length};
+  S.rawText=text;
+  return recs;
 }
-
 // ---------- timeline ----------
 // cum[i] = tempo video (ms) del record i dall'inizio della partita, con distanza minima fra cambiamenti visibili
 function buildTimeline(){
@@ -286,125 +277,7 @@ function locate(ms){
   return o;
 }
 
-// ---------- immagini Scryfall ----------
 const IMG={on:false,avail:false,map:new Map(),total:0,done:0,state:"idle",notice:"",promise:null,run:0};
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const yieldNow=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>r();c.port2.postMessage(0);});
-let wakeLock=null,exporting=false;
-async function keepAwake(){try{if(exporting&&navigator.wakeLock&&!document.hidden)wakeLock=await navigator.wakeLock.request("screen");}catch(e){}}
-function releaseAwake(){try{wakeLock&&wakeLock.release();}catch(e){}wakeLock=null;}
-document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake();});
-const waitVisible=()=>document.hidden?new Promise(r=>{const f=()=>{if(!document.hidden){document.removeEventListener("visibilitychange",f);r();}};document.addEventListener("visibilitychange",f);}):null;
-function setSt(t,warn){const e=$("imgst");e.textContent=t;e.className=warn?"warn":"";}
-const lsGet=k=>{try{return JSON.parse(localStorage.getItem("es.sc2:"+k));}catch(e){return null;}};
-const lsSet=(k,v)=>{try{localStorage.setItem("es.sc2:"+k,JSON.stringify(v));}catch(e){}};
-function faceInfo(card){
-  const fc=card.card_faces&&card.card_faces[0],uris=card.image_uris||(fc&&fc.image_uris);
-  if(!uris)return null;
-  const b=card.card_faces&&card.card_faces[1]&&card.card_faces[1].image_uris;
-  return{n:uris.normal||uris.large||uris.small,b:b?(b.normal||b.large):null,p:(fc&&fc.power)??card.power,t:(fc&&fc.toughness)??card.toughness};
-}
-async function postCollection(ids){
-  for(let a=0;a<3;a++){
-    const r=await fetch("https://api.scryfall.com/cards/collection",{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({identifiers:ids})});
-    if(r.status===429){await sleep(1500);continue;}
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    return r.json();
-  }
-  throw new Error("troppe richieste");
-}
-// nome normalizzato: apostrofi/accenti uniformi, niente suffisso "Token", solo il fronte di "A // B"
-const normName=n=>String(n||"").normalize("NFKC").replace(/[\u2018\u2019\u02bc`]/g,"'").replace(/[\u201c\u201d]/g,'"').split(/\s*\/\/?\s*(?=\S)/)[0].replace(/\s+token$/i,"").replace(/\s+/g," ").trim();
-async function getNamed(name){
-  for(let a=0;a<3;a++){
-    const r=await fetch("https://api.scryfall.com/cards/named?fuzzy="+encodeURIComponent(name),{headers:{"Accept":"application/json"}});
-    if(r.status===404)return null;
-    if(r.status===429){await sleep(1500);continue;}
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    return r.json();
-  }
-  throw new Error("troppe richieste");
-}
-async function searchTok(q){
-  for(let a=0;a<3;a++){
-    const r=await fetch("https://api.scryfall.com/cards/search?q="+encodeURIComponent(q)+"&unique=prints&include_extras=true&order=released&dir=desc",{headers:{"Accept":"application/json"}});
-    if(r.status===404)return{data:[]};
-    if(r.status===429){await sleep(1500);continue;}
-    if(!r.ok)throw new Error("HTTP "+r.status);
-    return r.json();
-  }
-  throw new Error("troppe richieste");
-}
-function loadImg(url){
-  return new Promise(res=>{const im=new Image();im.crossOrigin="anonymous";im.onload=()=>res(im);im.onerror=()=>res(null);im.src=url;});
-}
-async function startImages(){
-  const run=++IMG.run;IMG.map=new Map();IMG.total=0;IMG.done=0;IMG.state="loading";IMG.avail=false;
-  const list=[...S.uniq,...(S.uniqT||[])];IMG.total=list.length;
-  let netFail=0,got=0;
-  const resolved=new Map(); // k -> info
-  const todo=[];
-  const tokTodo=[];
-  for(const u of list){const c=lsGet(u.k);if(c&&c.n)resolved.set(u.k,c);else if(u.tok){if(!(c&&c.nf&&Date.now()-c.nf<864e5))tokTodo.push(u);}else todo.push(u);}
-  setSt(`Carico immagini carte 0/${list.length}`);
-  const lookup=new Map();
-  const fold=data=>{for(const cd of data){const fi=faceInfo(cd);if(!fi)continue;
-    const full=cd.name.toLowerCase(),fr=full.split(" // ")[0];
-    lookup.set("n:"+full,fi);lookup.set("n:"+fr,fi);lookup.set("n:"+normName(cd.name).toLowerCase(),fi);lookup.set("s:"+cd.set+"/"+cd.collector_number,fi);}};
-  // passo 1: set+numero oppure nome; passo 2: per i non trovati, solo nome
-  let pending=todo.map(u=>({u,byName:!u.sk}));
-  for(let pass=0;pass<2&&pending.length&&!netFail;pass++){
-    const next=[];
-    for(let i=0;i<pending.length;i+=75){
-      if(run!==IMG.run)return;
-      const chunk=pending.slice(i,i+75);
-      try{
-        const ids=chunk.map(x=>x.byName?{name:normName(x.u.name)}:{set:x.u.set.toLowerCase(),collector_number:String(x.u.cn)});
-        const j=await postCollection(ids);fold(j.data||[]);
-        for(const x of chunk){const fi=lookup.get(x.byName?"n:"+x.u.nk:"s:"+x.u.sk)||lookup.get("n:"+x.u.nk)||lookup.get("n:"+normName(x.u.name).toLowerCase());
-          if(fi){resolved.set(x.u.k,fi);lsSet(x.u.k,fi);}else if(!x.byName)next.push({u:x.u,byName:true});}
-      }catch(e){netFail++;break;}
-      await sleep(110);
-    }
-    pending=next;
-  }
-  // passo 3: per le carte ancora senza immagine, ricerca fuzzy e poi ricerca esatta anche tra le stampe speciali
-  for(const u of todo){
-    if(run!==IMG.run)return;if(netFail||resolved.has(u.k))continue;
-    const nn=normName(u.name);let fi=null;
-    try{const cd=await getNamed(nn);fi=cd&&faceInfo(cd);await sleep(110);
-      if(!fi){const j=await searchTok(`!"${nn.replace(/"/g,"")}"`);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;await sleep(110);}
-    }catch(e){netFail++;break;}
-    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}
-  }
-  // token: ricerca per nome (la collection non li trova bene), una richiesta alla volta, >=110 ms tra l'una e l'altra
-  for(const u of tokTodo){
-    if(run!==IMG.run)return;if(netFail)break;
-    const pt=u.cr&&u.p!=null&&u.t!=null?` pow=${u.p} tou=${u.t}`:"",cs=[...new Set(u.col.replace(/[^WUBRG]/g,""))].join("").toLowerCase(),col=` c${cs.length?"="+cs:":c"}`,bare=u.name.replace(/"/g,"").replace(/\s+token$/i,"").trim(),nm=` !"${bare}"`,st=(u.sub||bare).split(/\s+/).filter(Boolean).map(x=>` t:${x.toLowerCase()}`).join("");
-    let fi=null;
-    for(const q of [`t:token${nm}${pt}${col}`,`t:token${nm}${col}`,`t:token${nm}`,`t:token${st}${pt}${col}`,`t:token${st}`,`t:token "${bare}"`]){
-      try{const j=await searchTok(q);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;}catch(e){netFail++;break;}
-      await sleep(110);if(fi)break;
-    }
-    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}else if(!netFail)lsSet(u.k,{nf:Date.now()});
-  }
-  if(netFail&&!resolved.size){IMG.state="fail";IMG.avail=false;IMG.on=false;
-    setSt("Immagini non disponibili (rete bloccata o offline): uso le carte testuali.",true);$("useimg").checked=false;$("useimg").disabled=true;show(pos);return;}
-  // download immagini
-  const items=list.filter(u=>resolved.has(u.k));IMG.done=list.length-items.length;
-  let idx=0,fails=0;
-  const worker=async()=>{while(idx<items.length&&run===IMG.run){const u=items[idx++],fi=resolved.get(u.k);
-    const im=fi.n?await loadImg(fi.n):null;if(!im)fails++;
-    const imb=im&&fi.b?await loadImg(fi.b):null;
-    if(im)IMG.map.set(u.k,{im,imb,p:fi.p,t:fi.t,sk:u.sk,nk:u.nk});
-    IMG.done++;setSt(`Carico immagini carte ${IMG.done}/${IMG.total}`);if(IMG.done%6===0)show(pos);}};
-  await Promise.all([worker(),worker(),worker(),worker(),worker(),worker()]);
-  if(run!==IMG.run)return;
-  IMG.state="ready";IMG.avail=IMG.map.size>0;
-  if(!IMG.avail){IMG.on=false;$("useimg").checked=false;$("useimg").disabled=true;setSt("Immagini non disponibili: uso le carte testuali.",true);}
-  else{IMG.on=$("useimg").checked;{const miss=list.filter(u=>!IMG.map.has(u.k)).map(u=>u.name);setSt(`Immagini carte: ${IMG.map.size}/${IMG.total}`+(miss.length?` · senza immagine: ${miss.slice(0,8).join(", ")}${miss.length>8?"…":""}`:""));}}
-  show(pos);
-}
 function imgOf(c){
   if(!IMG.on||hidden(c))return null;
   let e;
@@ -763,13 +636,13 @@ function textCard(c){
   if(c.oracleText&&h>150){const ls=wrap(c.oracleText.replace(/\s+/g," "),w-pad*2,f(10),4);ls.forEach((l,i)=>text(l,pad,y+46+i*12,f(10),"#b9ad92"));}
 }
 // cache delle facce carta (immagine ridimensionata una volta sola + bordo / carta testuale / dorso) e degli aloni
-const FC=new Map();let fcPix=0,UID=0;
+const FC=new Map();let fcPix=0,UID=0,FCMAX=3.5e7;
 let ROT=null; // se impostato (carta tappata a 90 gradi): le facce vengono disegnate gia' ruotate, senza ricampionamento
 function face(key,w,h,draw,pad=0,rot=false){
   const lw=w+2*pad,lh=h+2*pad,dw=rot?lh:lw,dh=rot?lw:lh,pw=Math.max(1,Math.round(dw*SC)),ph=Math.max(1,Math.round(dh*SC)),k=key+(rot?"|r|":"|")+pw+"x"+ph;
   let c=FC.get(k);
   if(!c){
-    if(fcPix>3.5e7){FC.clear();fcPix=0;}
+    if(fcPix>FCMAX){FC.clear();fcPix=0;}
     const oc=typeof OffscreenCanvas==="function"?new OffscreenCanvas(pw,ph):Object.assign(document.createElement("canvas"),{width:pw,height:ph});const x=oc.getContext("2d",{alpha:!(w===W&&h===H)});
     x.scale(pw/dw,ph/dh);if(rot){x.translate(lh,0);x.rotate(Math.PI/2);}x.translate(pad,pad);
     const sv=ctx;ctx=x;try{draw();}finally{ctx=sv;}
@@ -786,11 +659,19 @@ const cardKey=c=>[c.name,c.isToken?1:0,c.color,(c.types||[]).join(),c.manaCost,(
 const glowSprite=(col,w,h,blur,lw)=>{const pad=Math.ceil(blur*1.3+lw+2);
   putFace("g"+col+"|"+blur+"|"+lw,w,h,()=>{ctx.shadowColor=col;ctx.shadowBlur=blur;ctx.lineWidth=lw;ctx.strokeStyle=col;rr(0,0,w,h,w*.05);ctx.stroke();},pad);};
 let CUR={extra:0,ctr:0,pt:0};
+// immagini carta: piramide a dimezzamenti esatti (canvas copiati dalla sorgente) -> ridimensionamento identico per Image (main) e ImageBitmap (worker)
+const PYR=new WeakMap();
+function pyr(src){let p=PYR.get(src);if(p)return p;
+  let w=src.naturalWidth||src.width,h=src.naturalHeight||src.height,c=new OffscreenCanvas(w,h);c.getContext("2d").drawImage(src,0,0);const lv=[c];
+  while(w%2===0&&h%2===0&&w>=96){w/=2;h/=2;const d=new OffscreenCanvas(w,h),x=d.getContext("2d");x.imageSmoothingQuality="high";x.drawImage(lv[lv.length-1],0,0,w,h);lv.push(d);}
+  PYR.set(src,lv);return lv;}
+function drawPyr(src,w,h){const lv=pyr(src),tw=w*SC;let k=0;while(k+1<lv.length&&lv[k+1].width>=tw)k++;
+  ctx.imageSmoothingQuality="high";ctx.drawImage(lv[k],0,0,w,h);}
 function drawCard(c,w,h){
   if(hidden(c)){putFace("back",w,h,()=>back(w,h));return;}
   const o=imgOf(c);
   if(o)putFace("i"+o.uid,w,h,()=>{
-    ctx.save();rr(0,0,w,h,w*.05);ctx.clip();ctx.drawImage(o.im,0,0,w,h);ctx.restore();
+    ctx.save();rr(0,0,w,h,w*.05);ctx.clip();drawPyr(o.im,w,h);ctx.restore();
     ctx.lineWidth=1;ctx.strokeStyle="#000a";rr(.5,.5,w-1,h-1,w*.05);ctx.stroke();});
   else putFace("t"+cardKey(c),w,h,()=>{ctx.save();ctx.scale(w/120,h/168);textCard(c);ctx.restore();});
   if(c.isAttacking||c.isBlocking){glowSprite(c.isAttacking?C.red:C.blue,w,h,Math.max(10,w*.18),Math.max(3,w*.045));}
@@ -1160,8 +1041,141 @@ function renderAt(ms,noskip){
 }
 
 
-// ---------- UI: anteprima ----------
 const fmt=ms=>{const s=Math.round(ms/1000);return Math.floor(s/60)+":"+String(s%60).padStart(2,"0");};
+</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+{const s=document.createElement("script");s.textContent=document.getElementById("rcode").textContent;document.head.appendChild(s);}
+const cv=$("cv");
+const PREV={cv,ctx:cv.getContext("2d",{alpha:false})};OUT=PREV;mainCtx=OUT.ctx;ctx=mainCtx;
+async function load(input){
+  const recs=loadData(await toText(input));
+  buildTimeline();
+  const h=S.header;
+  $("info").textContent=`${(h.players||[]).map(p=>p.name).join(" vs ")} · ${h.formatId||""} · ${S.games.length} partite · ${recs.length} record`;
+  $("stage").style.display="grid";
+  renderAt(0);
+  startImages();
+  return{duration:S.total,games:S.games.length,records:recs.length,uniqueCards:S.uniq.length};
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const yieldNow=()=>new Promise(r=>{const c=new MessageChannel();c.port1.onmessage=()=>r();c.port2.postMessage(0);});
+let wakeLock=null,exporting=false;
+async function keepAwake(){try{if(exporting&&navigator.wakeLock&&!document.hidden)wakeLock=await navigator.wakeLock.request("screen");}catch(e){}}
+function releaseAwake(){try{wakeLock&&wakeLock.release();}catch(e){}wakeLock=null;}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake();});
+const waitVisible=()=>document.hidden?new Promise(r=>{const f=()=>{if(!document.hidden){document.removeEventListener("visibilitychange",f);r();}};document.addEventListener("visibilitychange",f);}):null;
+function setSt(t,warn){const e=$("imgst");e.textContent=t;e.className=warn?"warn":"";}
+const lsGet=k=>{try{return JSON.parse(localStorage.getItem("es.sc2:"+k));}catch(e){return null;}};
+const lsSet=(k,v)=>{try{localStorage.setItem("es.sc2:"+k,JSON.stringify(v));}catch(e){}};
+function faceInfo(card){
+  const fc=card.card_faces&&card.card_faces[0],uris=card.image_uris||(fc&&fc.image_uris);
+  if(!uris)return null;
+  const b=card.card_faces&&card.card_faces[1]&&card.card_faces[1].image_uris;
+  return{n:uris.normal||uris.large||uris.small,b:b?(b.normal||b.large):null,p:(fc&&fc.power)??card.power,t:(fc&&fc.toughness)??card.toughness};
+}
+async function postCollection(ids){
+  for(let a=0;a<3;a++){
+    const r=await fetch("https://api.scryfall.com/cards/collection",{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},body:JSON.stringify({identifiers:ids})});
+    if(r.status===429){await sleep(1500);continue;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  }
+  throw new Error("troppe richieste");
+}
+// nome normalizzato: apostrofi/accenti uniformi, niente suffisso "Token", solo il fronte di "A // B"
+const normName=n=>String(n||"").normalize("NFKC").replace(/[\u2018\u2019\u02bc`]/g,"'").replace(/[\u201c\u201d]/g,'"').split(/\s*\/\/?\s*(?=\S)/)[0].replace(/\s+token$/i,"").replace(/\s+/g," ").trim();
+async function getNamed(name){
+  for(let a=0;a<3;a++){
+    const r=await fetch("https://api.scryfall.com/cards/named?fuzzy="+encodeURIComponent(name),{headers:{"Accept":"application/json"}});
+    if(r.status===404)return null;
+    if(r.status===429){await sleep(1500);continue;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  }
+  throw new Error("troppe richieste");
+}
+async function searchTok(q){
+  for(let a=0;a<3;a++){
+    const r=await fetch("https://api.scryfall.com/cards/search?q="+encodeURIComponent(q)+"&unique=prints&include_extras=true&order=released&dir=desc",{headers:{"Accept":"application/json"}});
+    if(r.status===404)return{data:[]};
+    if(r.status===429){await sleep(1500);continue;}
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+  }
+  throw new Error("troppe richieste");
+}
+function loadImg(url){
+  return new Promise(res=>{const im=new Image();im.crossOrigin="anonymous";im.onload=()=>res(im);im.onerror=()=>res(null);im.src=url;});
+}
+async function startImages(){
+  const run=++IMG.run;IMG.map=new Map();IMG.total=0;IMG.done=0;IMG.state="loading";IMG.avail=false;
+  const list=[...S.uniq,...(S.uniqT||[])];IMG.total=list.length;
+  let netFail=0,got=0;
+  const resolved=new Map(); // k -> info
+  const todo=[];
+  const tokTodo=[];
+  for(const u of list){const c=lsGet(u.k);if(c&&c.n)resolved.set(u.k,c);else if(u.tok){if(!(c&&c.nf&&Date.now()-c.nf<864e5))tokTodo.push(u);}else todo.push(u);}
+  setSt(`Carico immagini carte 0/${list.length}`);
+  const lookup=new Map();
+  const fold=data=>{for(const cd of data){const fi=faceInfo(cd);if(!fi)continue;
+    const full=cd.name.toLowerCase(),fr=full.split(" // ")[0];
+    lookup.set("n:"+full,fi);lookup.set("n:"+fr,fi);lookup.set("n:"+normName(cd.name).toLowerCase(),fi);lookup.set("s:"+cd.set+"/"+cd.collector_number,fi);}};
+  // passo 1: set+numero oppure nome; passo 2: per i non trovati, solo nome
+  let pending=todo.map(u=>({u,byName:!u.sk}));
+  for(let pass=0;pass<2&&pending.length&&!netFail;pass++){
+    const next=[];
+    for(let i=0;i<pending.length;i+=75){
+      if(run!==IMG.run)return;
+      const chunk=pending.slice(i,i+75);
+      try{
+        const ids=chunk.map(x=>x.byName?{name:normName(x.u.name)}:{set:x.u.set.toLowerCase(),collector_number:String(x.u.cn)});
+        const j=await postCollection(ids);fold(j.data||[]);
+        for(const x of chunk){const fi=lookup.get(x.byName?"n:"+x.u.nk:"s:"+x.u.sk)||lookup.get("n:"+x.u.nk)||lookup.get("n:"+normName(x.u.name).toLowerCase());
+          if(fi){resolved.set(x.u.k,fi);lsSet(x.u.k,fi);}else if(!x.byName)next.push({u:x.u,byName:true});}
+      }catch(e){netFail++;break;}
+      await sleep(110);
+    }
+    pending=next;
+  }
+  // passo 3: per le carte ancora senza immagine, ricerca fuzzy e poi ricerca esatta anche tra le stampe speciali
+  for(const u of todo){
+    if(run!==IMG.run)return;if(netFail||resolved.has(u.k))continue;
+    const nn=normName(u.name);let fi=null;
+    try{const cd=await getNamed(nn);fi=cd&&faceInfo(cd);await sleep(110);
+      if(!fi){const j=await searchTok(`!"${nn.replace(/"/g,"")}"`);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;await sleep(110);}
+    }catch(e){netFail++;break;}
+    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}
+  }
+  // token: ricerca per nome (la collection non li trova bene), una richiesta alla volta, >=110 ms tra l'una e l'altra
+  for(const u of tokTodo){
+    if(run!==IMG.run)return;if(netFail)break;
+    const pt=u.cr&&u.p!=null&&u.t!=null?` pow=${u.p} tou=${u.t}`:"",cs=[...new Set(u.col.replace(/[^WUBRG]/g,""))].join("").toLowerCase(),col=` c${cs.length?"="+cs:":c"}`,bare=u.name.replace(/"/g,"").replace(/\s+token$/i,"").trim(),nm=` !"${bare}"`,st=(u.sub||bare).split(/\s+/).filter(Boolean).map(x=>` t:${x.toLowerCase()}`).join("");
+    let fi=null;
+    for(const q of [`t:token${nm}${pt}${col}`,`t:token${nm}${col}`,`t:token${nm}`,`t:token${st}${pt}${col}`,`t:token${st}`,`t:token "${bare}"`]){
+      try{const j=await searchTok(q);fi=((j.data||[]).map(faceInfo).find(x=>x&&x.n))||null;}catch(e){netFail++;break;}
+      await sleep(110);if(fi)break;
+    }
+    if(fi){resolved.set(u.k,fi);lsSet(u.k,fi);}else if(!netFail)lsSet(u.k,{nf:Date.now()});
+  }
+  if(netFail&&!resolved.size){IMG.state="fail";IMG.avail=false;IMG.on=false;
+    setSt("Immagini non disponibili (rete bloccata o offline): uso le carte testuali.",true);$("useimg").checked=false;$("useimg").disabled=true;show(pos);return;}
+  // download immagini
+  const items=list.filter(u=>resolved.has(u.k));IMG.done=list.length-items.length;
+  let idx=0,fails=0;
+  const worker=async()=>{while(idx<items.length&&run===IMG.run){const u=items[idx++],fi=resolved.get(u.k);
+    const im=fi.n?await loadImg(fi.n):null;if(!im)fails++;
+    const imb=im&&fi.b?await loadImg(fi.b):null;
+    if(im)IMG.map.set(u.k,{im,imb,p:fi.p,t:fi.t,sk:u.sk,nk:u.nk});
+    IMG.done++;setSt(`Carico immagini carte ${IMG.done}/${IMG.total}`);if(IMG.done%6===0)show(pos);}};
+  await Promise.all([worker(),worker(),worker(),worker(),worker(),worker()]);
+  if(run!==IMG.run)return;
+  IMG.state="ready";IMG.avail=IMG.map.size>0;
+  if(!IMG.avail){IMG.on=false;$("useimg").checked=false;$("useimg").disabled=true;setSt("Immagini non disponibili: uso le carte testuali.",true);}
+  else{IMG.on=$("useimg").checked;{const miss=list.filter(u=>!IMG.map.has(u.k)).map(u=>u.name);setSt(`Immagini carte: ${IMG.map.size}/${IMG.total}`+(miss.length?` · senza immagine: ${miss.slice(0,8).join(", ")}${miss.length>8?"…":""}`:""));}}
+  show(pos);
+}
 let pos=0,playing=false,t0=0;
 const plLabel=()=>{const h=playing?"&#10074;&#10074; Pausa":"&#9654; Riproduci";document.querySelectorAll("button.pl").forEach(b=>b.innerHTML=b.closest("#fsbar")?(playing?"&#10074;&#10074;":"&#9654;"):h);};
 function show(ms){if(!S.total)return;pos=ms;renderAt(ms);const v=S.total?ms/S.total*1000:0;$("seek").value=v;$("seek2").value=v;$("tm").textContent=`${fmt(ms)} / ${fmt(S.total)}`;$("tm2").textContent=`${fmt(ms)} / ${fmt(S.total)}`;}
@@ -1362,6 +1376,157 @@ async function encodePipe(pc,fps,prog,K){
   }
   finally{exporting=false;releaseAwake();for(const sg of pool){try{sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
 }
+
+// ---- render worker completi: ogni worker disegna (OffscreenCanvas) E codifica interi blocchi di 2 s; il main thread assegna blocchi e muxa in ordine ----
+// Il codice di disegno e' lo stesso del main thread (script #rcode), caricato anche nel worker. Il worker rifa' il parsing del replay dal testo.
+const RWSRC=`let enc=null,qo={},fps=30,first=true,dbg={},cntF=0,queue=[],busy=false,stR=0,stW=0,stN=0;
+const post=(o,t)=>postMessage(o,t||[]);
+const perr=x=>post({t:"err",msg:String(x&&x.message||x)});
+async function run(){busy=true;
+ try{while(queue.length){const m=queue.shift();invalidate();
+  for(let i=m.a;i<m.b;i++){
+   if(dbg.fail!==undefined&&dbg.fail===dbg.idx&&++cntF>(dbg.after||0))throw new Error("injected failure");
+   const q=performance.now();
+   if(dbg.delay){while(performance.now()-q<dbg.delay);}
+   renderAt(i*1000/fps);
+   const vf=new VideoFrame(OUT.cv,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});
+   enc.encode(vf,{keyFrame:i===m.a,...qo});vf.close();stR+=performance.now()-q;stN++;
+   if(enc.encodeQueueSize>8){const w0=performance.now();await new Promise(r=>{const f=()=>{if(enc.encodeQueueSize<=4){enc.removeEventListener("dequeue",f);r();}};enc.addEventListener("dequeue",f);setTimeout(()=>{enc.removeEventListener("dequeue",f);r();},50);});stW+=performance.now()-w0;}
+  }
+  post({t:"st",r:stR,w:stW,n:stN});stR=stW=stN=0;}}
+ catch(x){perr(x);}
+ busy=false;}
+onmessage=e=>{const m=e.data;
+ try{
+ if(m.t==="init"){
+  FCMAX=2e7;SC=m.SC;fps=m.fps;dbg=m.dbg||{};qo=m.qopt||{};
+  loadData(m.text);S.opts=m.opts;S.showLog=m.showLog;buildTimeline();
+  IMG.map=new Map(m.imgs);IMG.on=m.on;
+  const oc=new OffscreenCanvas(m.w,m.h);OUT={cv:oc,ctx:oc.getContext("2d",{alpha:false})};mainCtx=ctx=OUT.ctx;
+  let probe=null;
+  if(m.probe){probe=[];for(const ms of m.probe){invalidate();renderAt(ms);probe.push(OUT.ctx.getImageData(0,0,m.w,m.h).data.buffer);}invalidate();}
+  enc=new VideoEncoder({output:(c,md)=>{const d=new ArrayBuffer(c.byteLength);c.copyTo(d);const o={t:"c",type:c.type,ts:c.timestamp,dur:c.duration,data:d};
+   if(first){first=false;const dc=md&&md.decoderConfig;if(dc){o.dc={codec:dc.codec,codedWidth:dc.codedWidth,codedHeight:dc.codedHeight};if(dc.description){const b=dc.description,u=ArrayBuffer.isView(b)?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):new Uint8Array(b);o.dc.description=u.slice().buffer;}}}
+   post(o,o.dc&&o.dc.description?[d,o.dc.description]:[d]);},error:perr});
+  enc.configure(m.cfg);
+  post({t:"ready",probe},probe||[]);}
+ else if(m.t==="chunk"){queue.push(m);if(!busy)run();}
+ }catch(x){perr(x);}};`;
+const psnrOf=(a,b)=>{let se=0;const A=new Uint8Array(a),B=new Uint8Array(b),n=A.length;for(let i=0;i<n;i+=4){const r=A[i]-B[i],g=A[i+1]-B[i+1],bl=A[i+2]-B[i+2];se+=r*r+g*g+bl*bl;}
+  return se===0?Infinity:10*Math.log10(255*255/(se/(n/4*3)));};
+// pool adattivo di worker completi: parte con 2, ne aggiunge uno alla volta finche' il throughput totale cresce >8% (misura ~3 s), toglie chi non da' guadagno.
+async function encodeRW(pc,fps,prog){
+  if(!window.Worker||!window.OffscreenCanvas||!window.VideoFrame||!window.createImageBitmap)throw new Error("disegno nei worker non disponibile");
+  await loadScript(LIB[pc.kind]);
+  const n=Math.ceil(S.total/1000*fps),G=fps*2,nC=Math.ceil(n/G),LOOK=24,hc=navigator.hardwareConcurrency||2;
+  const imgs=[],toClose=[];let imgBytes=0;
+  try{
+  if(IMG.on)for(const [k,e] of IMG.map){const im=await createImageBitmap(e.im),imb=e.imb?await createImageBitmap(e.imb):null;toClose.push(im);if(imb)toClose.push(imb);
+    imgBytes+=im.width*im.height*4+(imb?imb.width*imb.height*4:0);imgs.push([k,{im,imb,p:e.p,t:e.t,sk:e.sk,nk:e.nk}]);}
+  // memoria: stima per worker = immagini + replay + cache facce + frame; budget ~35% della RAM dichiarata
+  const est=imgBytes*2.4+S.rawText.length*6+8e7+pc.w*pc.h*4*4,budget=(navigator.deviceMemory||4)*0.35e9;
+  let cap=Math.max(1,Math.min(hc,8,nC,Math.floor(budget/est))),cap0=cap;
+  const chunks=[];for(let c=0;c<nC;c++)chunks.push({c,a:c*G,b:Math.min(n,(c+1)*G),out:[],got:0,bytes:0,done:false,w:null});
+  const M=pc.kind==="mp4"?Mp4Muxer:WebMMuxer,target=new M.ArrayBufferTarget();
+  const muxer=new M.Muxer({target,video:{codec:pc.mc,width:pc.w,height:pc.h,frameRate:fps},...(pc.kind==="mp4"?{fastStart:"in-memory"}:{})});
+  const url=URL.createObjectURL(new Blob([document.getElementById("rcode").textContent,"\n",RWSRC],{type:"text/javascript"}));
+  const pool=[],redo=[],hist={path:[],notes:[],max:0},smp=[],ST={r:0,w:0,n:0};
+  let nextNew=0,nextMux=0,firstC=true,ref=null,seq=0,err=null,wake=null,rcv=0,bytes=0,nch=0,probe=null,blockedUntil=0,backoff=20000,lastChange=0,lastS=0,lastY=0,vtxt="";
+  const dbg=window.ES&&ES.expRWdbg||{};
+  const wk=()=>{if(wake){const f=wake;wake=null;f();}};
+  const waitMsg=()=>new Promise(r=>{wake=r;setTimeout(wk,100);});
+  const t0=performance.now();
+  const alive=()=>pool.filter(s=>s.st!=="dead"),act=()=>pool.filter(s=>s.st==="on").length;
+  const note=t=>{hist.notes.push(t);if(hist.notes.length>6)hist.notes.shift();};
+  const rate=from=>{const c=smp[smp.length-1];if(!c)return null;const s=smp.find(x=>x.t>=from);if(!s||c.t-s.t<500)return null;return{fps:(c.n-s.n)/(c.t-s.t)*1000};};
+  const drop=(sg,why)=>{
+    if(sg.st==="dead")return;sg.st="dead";try{sg.w.terminate();}catch(e){}
+    for(const ch of sg.pend){ch.out=[];ch.got=0;ch.bytes=0;ch.w=null;redo.push(ch.c);}sg.pend.clear();if(sg.res){sg.res(false);sg.res=null;}
+    if(why){note(`worker ${sg.id+1} errore: ${why}`);cap=Math.min(cap,Math.max(1,act()));lastChange=performance.now();
+      if(probe&&probe.sg===sg){probe=null;blockedUntil=performance.now()+backoff;}
+      if(!alive().length)err=err||new Error(why);}
+    wk();};
+  const pump=()=>{while(nextMux<nC&&chunks[nextMux].done){const ch=chunks[nextMux];ch.out.sort((x,y)=>x.ts-y.ts);
+    for(const c of ch.out){muxer.addVideoChunk(new EncodedVideoChunk({type:c.type,timestamp:c.ts,duration:c.dur||Math.round(1e6/fps),data:c.data}),firstC?{decoderConfig:ref||undefined}:undefined);firstC=false;}
+    bytes+=ch.bytes;nch+=ch.out.length;ch.out=null;nextMux++;}};
+  const pms=[Math.min(1200,S.total-1),S.total*0.4,S.total*0.7,Math.max(0,S.total-1500)];
+  const spawn=isFirst=>{
+    const sg={id:seq++,w:null,st:"start",pend:new Set(),t0:performance.now(),tReady:0,res:null};
+    try{sg.w=new Worker(url);}catch(e){note("creazione worker fallita");cap=Math.min(cap,Math.max(1,act()));sg.st="dead";pool.push(sg);return sg;}
+    sg.ready=new Promise(r=>{sg.res=r;});
+    sg.w.onerror=e=>drop(sg,"worker: "+(e.message||"errore"));
+    sg.w.onmessageerror=()=>drop(sg,"messaggio non leggibile");
+    sg.w.onmessage=ev=>{const m=ev.data;if(sg.st==="dead")return;
+      if(m.t==="ready"){
+        if(m.probe){ // verifica: il disegno del worker deve coincidere con quello del main thread
+          let worst=Infinity;
+          for(let k=0;k<m.probe.length;k++){invalidate();renderAt(pms[k]);const d=OUT.ctx.getImageData(0,0,OUT.cv.width,OUT.cv.height).data;worst=Math.min(worst,psnrOf(d.buffer,m.probe[k]));}
+          invalidate();vtxt=worst===Infinity?"verifica worker/main: pixel identici":`verifica worker/main: PSNR ${worst.toFixed(1)} dB`;PIPE.psnr=worst;
+          if(worst<40){err=new Error("disegno del worker diverso dal main thread ("+vtxt+")");drop(sg);wk();return;}}
+        if(sg.st==="start")sg.st="on";sg.tReady=performance.now();if(sg.res){sg.res(true);sg.res=null;}wk();}
+      else if(m.t==="st"){ST.r+=m.r;ST.w+=m.w;ST.n+=m.n;}
+      else if(m.t==="c"){
+        if(m.dc){const d=m.dc.description?new Uint8Array(m.dc.description):null;
+          if(!ref)ref={...m.dc,description:d};else if(!sameBytes(ref.description,d)){drop(sg,"avcC diverso dal primo encoder");return;}}
+        const ci=Math.floor(Math.round(m.ts*fps/1e6)/G),ch=chunks[ci];if(!ch||ch.done||ch.w!==sg)return;
+        ch.out.push(m);ch.bytes+=m.data.byteLength;ch.got++;rcv++;
+        if(ch.got===ch.b-ch.a){
+          if(!ch.out.some(x=>x.ts===Math.round(ch.a*1e6/fps)&&x.type==="key")){drop(sg,"blocco senza keyframe");return;}
+          ch.done=true;sg.pend.delete(ch);pump();}
+        wk();}
+      else if(m.t==="err")drop(sg,"worker: "+m.msg);};
+    pool.push(sg);hist.path.push(act()+alive().filter(s=>s.st==="start").length);hist.max=Math.max(hist.max,hist.path[hist.path.length-1]);
+    try{sg.w.postMessage({t:"init",text:S.rawText,opts:S.opts,showLog:S.showLog,SC,w:pc.w,h:pc.h,fps,on:IMG.on,imgs,cfg:pc.cfg,qopt:pc.qopt,probe:isFirst?pms:null,dbg:{...dbg,idx:sg.id}});}
+    catch(e){drop(sg,"invio dati al worker: "+(e&&e.message||e));}
+    return sg;};
+  const take=()=>{if(redo.length){redo.sort((x,y)=>x-y);return chunks[redo.shift()];}
+    if(nextNew<nC&&nextNew<nextMux+LOOK)return chunks[nextNew++];return null;};
+  const modeTxt=()=>`worker completi ${act()} (disegno+codifica), ${pc.hw?"hardware":"software"}`;
+  const histTxt=()=>hist.path.join("→")+(hist.notes.length?" ("+hist.notes.join(", ")+")":"");
+  const diag=fin=>{const el=(performance.now()-t0)/1000,fo=rcv/el,r=rate(performance.now()-2500),thr=r?r.fps:fo;
+    $("diag").textContent=`${modeTxt()} (max provati ${hist.max}, tetto ${cap0}) · ${histTxt()} · ${pc.cfg.codec} (${pc.w}x${pc.h}) · ${pc.rate} · bitrate reale ${nch?(bytes*8/(nch/fps)/1e6).toFixed(2):"-"} Mbit/s${fin?" (finale)":""} · throughput ${thr.toFixed(1)} fotogrammi/s = ${(thr/fps).toFixed(1)}x tempo reale (medio ${fo.toFixed(1)}) · disegno+copia ${(ST.r/Math.max(1,ST.n)).toFixed(1)} ms/fotogramma nei worker, attesa encoder ${(ST.r+ST.w>0?ST.w/(ST.r+ST.w)*100:0).toFixed(0)}% · ${vtxt}`;};
+  const ctl=()=>{
+    const now=performance.now();if(now-lastS<250)return;lastS=now;
+    smp.push({t:now,n:rcv});while(smp.length>40)smp.shift();
+    for(const s of pool)if(s.st==="start"&&now-s.t0>40000)drop(s,"worker non avviato");
+    if(err)return;
+    if(probe){const sg=probe.sg;
+      if(sg.st==="on"&&now-sg.tReady>=4500){const r=rate(sg.tReady+1500);
+        if(r&&r.fps>probe.base*1.08){note(`${act()} tenuto`);backoff=20000;}
+        else{note(`${act()} tolto: nessun guadagno`);sg.st="ret";backoff=Math.min(backoff*2,120000);blockedUntil=now+backoff;}
+        probe=null;lastChange=now;}
+      else if(sg.st==="dead"){probe=null;}
+      return;}
+    const a=act();
+    if(a>0&&a<cap&&a===alive().length&&now>=blockedUntil&&now-lastChange>=3500&&nC-nextMux>a*2+2){
+      const r=rate(now-2800);
+      if(r){const sg=spawn(false);probe={sg,base:r.fps};}}};
+  exporting=true;keepAwake();
+  try{
+    const first=spawn(true);if(cap>1)spawn(false);
+    await Promise.race([first.ready,new Promise((_,rej)=>setTimeout(()=>rej(new Error("worker non avviato")),40000))]);
+    if(first.st==="dead")throw err||new Error("worker non avviato");
+    if(err)throw err;
+    lastChange=performance.now();
+    while(nextMux<nC){
+      if(err)throw err;
+      ctl();
+      for(const sg of pool){
+        if(sg.st==="on")while(sg.pend.size<2){const ch=take();if(!ch)break;ch.w=sg;sg.pend.add(ch);sg.w.postMessage({t:"chunk",c:ch.c,a:ch.a,b:ch.b});}
+        else if(sg.st==="ret"&&!sg.pend.size)drop(sg);}
+      const now=performance.now();
+      if(now-lastY>100){lastY=now;prog(Math.min(1,rcv/n));if(rcv>1)diag(false);}
+      if(!alive().length)throw err||new Error("nessun worker attivo");
+      await waitMsg();
+    }
+    if(err)throw err;
+    muxer.finalize();diag(true);
+    PIPE.mode=modeTxt();PIPE.hist=histTxt();PIPE.max=hist.max;PIPE.rw=true;
+    return new Blob([target.buffer],{type:pc.kind==="mp4"?"video/mp4":"video/webm"});
+  }
+  finally{exporting=false;releaseAwake();for(const sg of pool){try{sg.w&&sg.w.terminate();}catch(e){}}URL.revokeObjectURL(url);}
+  }finally{for(const b of toClose){try{b.close();}catch(e){}}}
+}
 const PIPE={};
 async function encodeRecorder(fps,prog,bps){ // tempo reale
   const mime=["video/webm;codecs=vp9","video/webm"].find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m));
@@ -1395,12 +1560,14 @@ $("go").onclick=async()=>{
       // modalita': auto = pipeline con encoder paralleli, poi worker singolo, poi percorso semplice (ogni errore scala al successivo)
       const em=window.ES&&ES.expMode||"auto",hc=navigator.hardwareConcurrency||2;
       const fx=window.ES&&ES.expK||0; // expK: pool fisso (test); altrimenti adattivo
-      const plan=em==="simple"?["simple"]:em==="worker"?["worker","simple"]:hc<2&&!fx?["worker","simple"]:["parallel","worker","simple"];
+      const rwOK=em==="auto"&&!fx&&hc>=2&&$("fast").checked&&OUT!==PREV&&!(window.ES&&ES.expRW===false)&&window.OffscreenCanvas&&window.createImageBitmap&&window.Worker;
+      const plan=em==="simple"?["simple"]:em==="worker"?["worker","simple"]:hc<2&&!fx?["worker","simple"]:[...(rwOK?["rworkers"]:[]),"parallel","worker","simple"];
       let why="";PIPE.note="";PIPE.kn=fx?`pool fisso ${fx}`:"";blob=null;
       for(const m of plan){
         try{
           if(m==="simple"){blob=await encodeWebCodecs(pc,fps,prog);if(why)$("diag").textContent+=" · modalita' semplice, fallback: "+why;}
           else if(m==="worker")blob=await encodePipe(pc,fps,prog,1);
+          else if(m==="rworkers")blob=await encodeRW(pc,fps,prog);
           else blob=await encodePipe(pc,fps,prog,fx); // adattivo: aggiunge/toglie encoder da solo; un encoder che fallisce viene escluso senza fermare l'export
           break;
         }catch(e){why=(why?why+"; ":"")+(e&&e.message||e);console.warn("export",m,e);blob=null;
