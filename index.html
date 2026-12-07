@@ -85,19 +85,22 @@ video{max-width:100%;border-radius:8px}
  <h2 style="font-size:18px">Registra scheda Endstep</h2>
  <div class="row" style="flex-direction:column;align-items:flex-start">
   <ol style="margin:0;padding-left:20px;line-height:1.5">
-   <li>Apri il replay su endstep.cc in un&rsquo;altra scheda di Chrome/Edge, mettila a schermo intero della finestra (o massimizza) e scegli la velocit&agrave; 1x/2x/4x.</li>
-   <li>Qui scegli qualit&agrave; e formato.</li>
-   <li>Premi &laquo;Avvia registrazione&raquo; e nel popup scegli la scheda di Endstep (&laquo;Scheda di Chrome&raquo;); spunta l&rsquo;audio se vuoi.</li>
-   <li>Torna sulla scheda Endstep e premi play.</li>
-   <li>A fine replay torna qui e premi &laquo;Ferma e salva&raquo; (oppure usa &laquo;Interrompi condivisione&raquo; del browser).</li>
+   <li>Apri il replay su endstep.cc in un&rsquo;altra scheda di Chrome/Edge e scegli la velocit&agrave; 1x/2x/4x.</li>
+   <li>Qui scegli qualit&agrave; e opzioni, poi premi &laquo;Avvia registrazione&raquo; e nel popup scegli la scheda di Endstep (&laquo;Scheda di Chrome&raquo;); spunta l&rsquo;audio se vuoi.</li>
+   <li>Torna sulla scheda Endstep e premi play. La registrazione parte da sola al primo cambiamento e si ferma da sola quando il replay finisce.</li>
   </ol>
-  <small style="color:var(--muted)">La registrazione avviene in tempo reale (a 4x un replay di 27 min dura ~7 min). WebM pu&ograve; essere convertito, ma va bene per YouTube/Telegram.</small>
+  <small style="color:var(--muted)">Nel frattempo puoi fare altro: questa scheda pu&ograve; restare in secondo piano e puoi usare altre finestre. Tieni la finestra di Endstep non ridotta a icona (Chrome continua a disegnare le schede condivise anche se non sono in primo piano, ma su alcuni sistemi minimizzare la finestra ferma gli aggiornamenti). Il player guarda solo il video catturato: con l&rsquo;avvio automatico aspetta che l&rsquo;immagine cambi; con il taglio pause, se per N secondi non cambia nulla mette in pausa la registrazione e riprende al cambiamento successivo (il file resta continuo, senza buchi); con lo stop automatico salva dopo N secondi senza cambiamenti. La registrazione &egrave; in tempo reale (a 4x un replay di 27 min dura ~7 min). WebM pu&ograve; essere convertito, ma va bene per YouTube/Telegram.</small>
  </div>
  <div class="row">
   <label>Risoluzione <select id="rsres"><option value="1920x1080" selected>1080p</option><option value="2560x1440">1440p</option><option value="3840x2160">4K</option><option value="0x0">Come lo schermo</option></select></label>
   <label>FPS <select id="rsfps"><option>30</option><option>60</option></select></label>
   <label>Qualit&agrave; <select id="rsq"><option value="8">8 Mbps</option><option value="16" selected>16 Mbps</option><option value="30">30 Mbps</option><option value="50">50 Mbps</option></select></label>
   <span>Formato: <b id="rsfmt"></b></span>
+ </div>
+ <div class="row">
+  <label><input type="checkbox" id="rsauto"> Avvio automatico quando il replay parte</label>
+  <label><input type="checkbox" id="rsidle"> Stop automatico dopo <input type="number" id="rsidlen" min="2" max="600" style="width:70px"> s senza cambiamenti</label>
+  <label><input type="checkbox" id="rscut"> Taglia le pause pi&ugrave; lunghe di <input type="number" id="rscutn" min="1" max="60" step="0.5" style="width:70px"> s</label>
  </div>
  <div class="row">
   <button id="rsgo" class="main" type="button">Avvia registrazione</button>
@@ -555,7 +558,7 @@ function buildSeg(seg){
 }
 
 // ---------- eventi -> effetti e didascalie ----------
-function pname(p){const pl=(S.header.players||[]);return(pl.find(x=>String(x.seat)===String(p))||{}).name||("Giocatore "+p);}
+function pname(p){const pl=(S.header.players||[]);return(pl.find(x=>String(x.seat)===String(p))||{}).name||("Player "+p);}
 const MANACOL={W:"#f3e9b0",U:"#5aa8f0",B:"#a58cc0",R:"#f06a45",G:"#6ccf62",C:"#cfcfcf"};
 function cardFor(id,name){const c=S.cardById.get(id);return c||{id:id||0,name:name||"?",types:[],subtypes:[],supertypes:[],color:"C",manaCost:"",oracleText:""};}
 function buildEvents(seg){
@@ -563,7 +566,7 @@ function buildEvents(seg){
   for(let i=seg.i0;i<=seg.i1;i++){
     const e=rs[i].event;if(!e)continue;const t=cum[i],pl=e.playerName||pname(e.playerIndex);
     switch(e.type){
-      case"TURN_BEGAN":fx.banner.push({t,text:`Turno ${e.turnNumber} - ${pl}`,k:"turn"});break;
+      case"TURN_BEGAN":fx.banner.push({t,text:`Turn ${e.turnNumber} - ${pl}`,k:"turn"});break;
       case"MULLIGAN":fx.banner.push({t,text:`MULLIGAN - ${pl}`,k:"mull"});fx.shuffle.push({t,side:sideId(e.playerIndex)});break;
       case"SHUFFLE":fx.shuffle.push({t,side:sideId(e.playerIndex)});break;
       case"PLAYER_DAMAGED":if(e.amount>0){fx.lunge.push({t,id:e.cardId,pl:sideId(e.playerIndex)});fx.pop.push({t:t+200,pl:sideId(e.playerIndex),amt:e.amount});}break;
@@ -572,11 +575,11 @@ function buildEvents(seg){
       case"TAP_MANA":if(e.cardId!=null)fx.glow.push({t,id:e.cardId,col:"#cfcfcf",dur:750,k:"mana"});break;
       case"CARD_ATTACHMENT":if(e.cardId!=null)fx.glow.push({t,id:e.cardId,col:C.blue,dur:900,k:"abil"});break;
       case"SCRY":{const m=/\((\d+) to top, (\d+) to bottom\)/.exec(e.message||""),n=m?Math.min(4,Math.max(1,+m[1]+ +m[2])):1;
-        fx.reveal.push({t,dur:1800,backs:n,title:`${pl} scruta`,sub:m?`${m[1]} in cima, ${m[2]} in fondo`:""});break;}
+        fx.reveal.push({t,dur:1800,backs:n,title:`${pl} scries`,sub:m?`${m[1]} on top, ${m[2]} on bottom`:""});break;}
       case"CARD_REVEALED":{const ids=e.cardIds||(e.cardId!=null?[e.cardId]:[]),nm=e.cardNames||(e.cardName?[e.cardName]:[]);
         const last=fx.reveal[fx.reveal.length-1];
         if(last&&last.cards&&Math.abs(last.t-t)<400){ids.forEach((id,k)=>last.cards.push(cardFor(id,nm[k])));break;}
-        fx.reveal.push({t,dur:1900,cards:ids.map((id,k)=>cardFor(id,nm[k])),title:"Carta rivelata",sub:`mano di ${pl}`});break;}
+        fx.reveal.push({t,dur:1900,cards:ids.map((id,k)=>cardFor(id,nm[k])),title:"Card revealed",sub:`${pl}'s hand`});break;}
       case"ADD_LOG":if(/countered/i.test(e.message||"")){
         for(let j=i;j>=Math.max(seg.i0,i-5);j--){const q=rs[j].event,m=q&&q.type==="CARD_ZONE_CHANGE"&&/^(.+): Stack -> Graveyard$/.exec(q.message||"");if(m){fx.cnt.push({t:cum[j],name:m[1]});break;}}}break;
       case"GAME_OUTCOME":fx.outcome={t,winner:+e.playerIndex,text:e.message};break;
@@ -584,43 +587,43 @@ function buildEvents(seg){
   }
 }
 function buildCaptions(seg){
-  const rs=S.recs,fx=seg.fx,cum=S.cum,idn=id=>S.idName.get(id)||"una carta";
+  const rs=S.recs,fx=seg.fx,cum=S.cum,idn=id=>S.idName.get(id)||"a card";
   const out=[];
   const push=(i,pr,text)=>out.push({i,t:cum[i],pr,text});
   for(let i=seg.i0;i<=seg.i1;i++){
     const e=rs[i].event;if(!e)continue;const pl=e.playerName||pname(e.playerIndex);
     switch(e.type){
-      case"GAME_STARTED":push(i,3,`Partita iniziata: comincia ${pl}`);break;
-      case"TURN_BEGAN":push(i,4,`Turno ${e.turnNumber} - ${pl}`);break;
+      case"GAME_STARTED":push(i,3,`Game started: ${pl} goes first`);break;
+      case"TURN_BEGAN":push(i,4,`Turn ${e.turnNumber} - ${pl}`);break;
       case"SPELL_CAST":{
         let tg="";
         for(let j=i;j<=Math.min(i+40,seg.i1);j++){const s=S.states[j];const it=s&&s.stack.find(x=>x.sourceCard&&x.sourceCard.id===e.cardId&&!x.isAbility);
-          if(it){const ts=(it.targets||[]).map(x=>x.zone==="Player"?"un giocatore":(S.idName.get(x.id)||"una carta"));if(ts.length)tg=" -> bersaglio "+ts.join(", ");break;}}
-        push(i,3,`${pl} lancia ${e.cardName}${tg}`);break;}
-      case"ABILITY_ACTIVATED":push(i,2,`${pl} attiva ${e.cardName}`);break;
-      case"TRIGGER_FIRED":push(i,2,`Si attiva ${e.cardName}`);break;
-      case"LAND_PLAYED":push(i,2,`${pl} gioca ${e.cardName}`);break;
-      case"ATTACKERS_DECLARED":if(e.amount>0){const nm=(e.attackerIds||[]).map(idn);push(i,3,`${pl} attacca con ${nm.slice(0,4).join(", ")}${nm.length>4?" +"+(nm.length-4):""}`);}break;
-      case"BLOCKERS_DECLARED":if(e.amount>0){const pr=Object.entries(S.blk[i]||{}).slice(0,3).map(([a,b])=>`${idn(+a)} blocca ${idn(+b)}`);push(i,3,`${pl} blocca: ${pr.join("; ")}`);}break;
-      case"PLAYER_DAMAGED":if(e.amount>0)push(i,2,`${e.cardName||"Danno"} infligge ${e.amount} danni a ${e.playerName||pname(e.playerIndex)}`);break;
-      case"CARD_DAMAGED":if(e.amount>0)push(i,2,`${e.cardName||"Danno"} infligge ${e.amount} danni a ${e.targetCardName||"una creatura"}`);break;
-      case"PLAYER_LIFE_CHANGED":push(i,1,`${pl}: vita ${e.oldValue} -> ${e.newValue}`);break;
-      case"MULLIGAN":push(i,3,`${pl} fa mulligan`);break;
-      case"HAND_KEPT":push(i,1,`${pl} tiene la mano`);break;
-      case"HAND_SETTLED":push(i,1,`${pl} tiene ${e.amount} carte${e.mulligans?` dopo ${e.mulligans} mulligan`:""}`);break;
-      case"SHUFFLE":push(i,1,`${pl} rimescola il mazzo`);break;
-      case"SCRY":push(i,2,`${pl} scruta`);break;
-      case"CARD_REVEALED":push(i,2,`Rivelata: ${(e.cardNames||[e.cardName]).join(", ")} (mano di ${pl})`);break;
-      case"DISCARD_LOG":push(i,2,e.cardName?`${pl} scarta ${e.cardName}`:(e.message||"Scarto"));break;
-      case"CARD_ATTACHMENT":push(i,2,`${e.cardName} viene assegnata a ${e.targetCardName}`);break;
-      case"MODE_CHOSEN":{const m=/has chosen (.*)$/.exec(e.message||"");push(i,2,m?`${pl} sceglie: ${m[1]}`:"Modalita' scelta");break;}
-      case"EFFECT_REPLACED":{const m=/^(.*) enters tapped\.?$/.exec(e.message||"");if(m)push(i,1,`${m[1]} entra TAPPATA`);break;}
+          if(it){const ts=(it.targets||[]).map(x=>x.zone==="Player"?"a player":(S.idName.get(x.id)||"a card"));if(ts.length)tg=" targeting "+ts.join(", ");break;}}
+        push(i,3,`${pl} casts ${e.cardName}${tg}`);break;}
+      case"ABILITY_ACTIVATED":push(i,2,`${pl} activates ${e.cardName}`);break;
+      case"TRIGGER_FIRED":push(i,2,`${e.cardName} triggers`);break;
+      case"LAND_PLAYED":push(i,2,`${pl} plays ${e.cardName}`);break;
+      case"ATTACKERS_DECLARED":if(e.amount>0){const nm=(e.attackerIds||[]).map(idn);push(i,3,nm.length===1?`${pl} attacks with ${nm[0]}`:`${pl} attacks with ${nm.length} creatures`);}break;
+      case"BLOCKERS_DECLARED":if(e.amount>0){const pr=Object.entries(S.blk[i]||{}).slice(0,3).map(([a,b])=>`${idn(+a)} blocks ${idn(+b)}`);push(i,3,pr.join("; "));}break;
+      case"PLAYER_DAMAGED":if(e.amount>0)push(i,2,`${e.cardName||"Damage"} deals ${e.amount} damage to ${e.playerName||pname(e.playerIndex)}`);break;
+      case"CARD_DAMAGED":if(e.amount>0)push(i,2,`${e.cardName||"Damage"} deals ${e.amount} damage to ${e.targetCardName||"a creature"}`);break;
+      case"PLAYER_LIFE_CHANGED":push(i,1,`${pl}: life ${e.oldValue} -> ${e.newValue}`);break;
+      case"MULLIGAN":push(i,3,`${pl} takes a mulligan`);break;
+      case"HAND_KEPT":push(i,1,`${pl} keeps their hand`);break;
+      case"HAND_SETTLED":push(i,1,`${pl} keeps ${e.amount} cards${e.mulligans?` after ${e.mulligans} mulligan${e.mulligans>1?"s":""}`:""}`);break;
+      case"SHUFFLE":push(i,1,`${pl} shuffles their library`);break;
+      case"SCRY":push(i,2,`${pl} scries`);break;
+      case"CARD_REVEALED":push(i,2,`Revealed: ${(e.cardNames||[e.cardName]).join(", ")} (${pl}'s hand)`);break;
+      case"DISCARD_LOG":push(i,2,e.cardName?`${pl} discards ${e.cardName}`:(e.message||"Discard"));break;
+      case"CARD_ATTACHMENT":push(i,2,`${e.cardName} attached to ${e.targetCardName}`);break;
+      case"MODE_CHOSEN":{const m=/has chosen (.*)$/.exec(e.message||"");push(i,2,m?`${pl} chooses ${m[1]}`:"Mode chosen");break;}
+      case"EFFECT_REPLACED":{const m=/^(.*) enters tapped\.?$/.exec(e.message||"");if(m)push(i,1,`${m[1]} enters tapped`);break;}
       case"CARD_ZONE_CHANGE":{
         const m=/^(.+): Stack -> Graveyard$/.exec(e.message||"");
-        if(m&&fx.cnt.some(c=>c.name===m[1]&&Math.abs(c.t-cum[i])<1500))push(i,3,`${m[1]} viene neutralizzata`);
-        else if(e.cardName&&e.fromZone==="Battlefield"&&e.toZone==="Graveyard")push(i,2,`${e.cardName} va al cimitero`);
-        else if(e.cardName&&e.toZone==="Exile")push(i,1,`${e.cardName} viene esiliata`);break;}
-      case"GAME_OUTCOME":push(i,3,e.message?e.message.replace(/^Winner:/,"Vince"):"Fine partita");break;
+        if(m&&fx.cnt.some(c=>c.name===m[1]&&Math.abs(c.t-cum[i])<1500))push(i,3,`${m[1]} is countered`);
+        else if(e.cardName&&e.fromZone==="Battlefield"&&e.toZone==="Graveyard")push(i,2,`${e.cardName} goes to the graveyard`);
+        else if(e.cardName&&e.toZone==="Exile")push(i,1,`${e.cardName} is exiled`);break;}
+      case"GAME_OUTCOME":push(i,3,e.message?e.message.replace(/^Winner:\s*(.*)$/,"$1 wins"):"Game over");break;
     }
   }
   let last=-1e9;const cap=[];
@@ -738,7 +741,7 @@ function abilityTile(s,w,h){
   ctx.save();ctx.scale(w/190,h/130);w=190;h=130;
   const c=s.sourceCard||{},t=tint(c);
   rr(0,0,w,h,10);ctx.fillStyle=mix(t,"#14100b",.82);ctx.fill();ctx.lineWidth=3;ctx.strokeStyle=C.gold;rr(1,1,w-2,h-2,10);ctx.stroke();
-  text(s.isTrigger?"INNESCO":"ABILITÀ",12,24,f(14,"bold"),C.gold);
+  text(s.isTrigger?"TRIGGER":"ABILITY",12,24,f(14,"bold"),C.gold);
   text(clip(c.name||"?",w-24,f(18,"bold")),12,50,f(18,"bold"),C.text);
   const d=(s.abilityDescription||"").replace(/\s*\(Targeting.*$/,"").replace(/\s*\[.*$/,"");
   wrap(d,w-24,f(12),4).forEach((l,i)=>text(l,12,70+i*15.5,f(12),"#cfc4a8"));
@@ -801,7 +804,7 @@ function drawEntry(it,st,env){
     const a=Math.min(1,(p.x-.1)*6,(.95-p.x)*8),pop=1+.2*Math.sin(Math.min(1,(p.x-.1)*5)*Math.PI);
     ctx.save();ctx.globalAlpha=a;ctx.translate(p.cx,p.cy);ctx.rotate(-.1);ctx.scale(pop,pop);
     rr(-170,-30,340,60,10);ctx.fillStyle="#5a0e0a";ctx.fill();ctx.lineWidth=4;ctx.strokeStyle="#ff5a46";ctx.stroke();
-    text("NEUTRALIZZATA",0,2,f(36,"bold"),"#ffd8d0","center","middle");ctx.restore();}
+    text("COUNTERED",0,2,f(36,"bold"),"#ffd8d0","center","middle");ctx.restore();}
   if(e&&e.badge>1){
     const bw=Math.abs(Math.cos(p.r))*p.w+Math.abs(Math.sin(p.r))*p.h,bh=Math.abs(Math.sin(p.r))*p.w+Math.abs(Math.cos(p.r))*p.h,x=p.cx+bw/2-12,y=p.cy-bh/2+12;
     ctx.beginPath();ctx.arc(x,y,17,0,7);ctx.fillStyle="#1a1209";ctx.fill();ctx.lineWidth=2.5;ctx.strokeStyle=C.gold;ctx.stroke();text("x"+e.badge,x,y+1,f(17,"bold"),C.text,"center","middle");
@@ -810,8 +813,8 @@ function drawEntry(it,st,env){
 const ease=x=>1-Math.pow(1-Math.min(1,Math.max(0,x)),3);
 
 // ---------- scena ----------
-const PHASES=[["UNTAP","Stap"],["UPKEEP","Mantenimento"],["DRAW","Acquisizione"],["MAIN1","Principale 1"],["COMBAT_BEGIN","Inizio combatt."],["COMBAT_DECLARE_ATTACKERS","Attaccanti"],["COMBAT_DECLARE_BLOCKERS","Bloccanti"],["COMBAT_DAMAGE","Danni"],["COMBAT_END","Fine combatt."],["MAIN2","Principale 2"],["END_OF_TURN","Fase finale"]];
-const PALIAS={BEGIN_COMBAT:"COMBAT_BEGIN",DECLARE_ATTACKERS:"COMBAT_DECLARE_ATTACKERS",DECLARE_BLOCKERS:"COMBAT_DECLARE_BLOCKERS",END_COMBAT:"COMBAT_END",END_STEP:"END_OF_TURN",CLEANUP:"END_OF_TURN",COMBAT_FIRST_STRIKE_DAMAGE:"COMBAT_DAMAGE"};
+const PHASES=[["UNTAP","Untap"],["UPKEEP","Upkeep"],["DRAW","Draw"],["MAIN1","Main 1"],["COMBAT_BEGIN","Beginning of Combat"],["COMBAT_DECLARE_ATTACKERS","Declare Attackers"],["COMBAT_DECLARE_BLOCKERS","Declare Blockers"],["COMBAT_DAMAGE","Combat Damage"],["COMBAT_END","End of Combat"],["MAIN2","Main 2"],["END_OF_TURN","End Step"],["CLEANUP","Cleanup"]];
+const PALIAS={BEGIN_COMBAT:"COMBAT_BEGIN",DECLARE_ATTACKERS:"COMBAT_DECLARE_ATTACKERS",DECLARE_BLOCKERS:"COMBAT_DECLARE_BLOCKERS",END_COMBAT:"COMBAT_END",END_STEP:"END_OF_TURN",COMBAT_FIRST_STRIKE_DAMAGE:"COMBAT_DAMAGE"};
 function phaseKey(st){const k=st.step&&st.step!=="UNKNOWN"?st.step:st.phase;return PALIAS[k]||k;}
 const GR={};
 function bg(){ctx.fillStyle=C.bg;ctx.fillRect(0,0,W,H);}
@@ -834,7 +837,7 @@ function panel(p,side,seg,v,st,env){
   rr(X,Y,PWD,PHT,14);ctx.fillStyle=C.panel;ctx.fill();ctx.lineWidth=act?3:1.5;ctx.strokeStyle=act?C.gold:C.line;ctx.stroke();
   if(fl){ctx.save();rr(X,Y,PWD,PHT,14);ctx.clip();ctx.globalAlpha=.45*(1-fl.x);ctx.fillStyle=fl.d<0?"#e5333d":"#3dc25a";ctx.fillRect(X,Y,PWD,PHT);ctx.restore();}
   text(clip(p.name,196,f(26,"bold")),X+14,Y+34,f(26,"bold"),C.text);
-  text((isMe?"Tu":"")+(isMe&&act?" · ":"")+(act?"Turno attivo":""),X+14,Y+57,f(15),act?C.gold:C.dim);
+  text((isMe?"(you)":"")+(isMe&&act?" · ":"")+(act?"Active turn":""),X+14,Y+57,f(15),act?C.gold:C.dim);
   const col=val<=5?C.red:fl?(fl.d<0?"#ff8a7a":"#9be09b"):C.text,lf=String(val),lfs=lf.length>2?80:100;
   text(lf,X+14,Y+150,f(lfs,"bold"),col);
   if(fl){ctx.globalAlpha=Math.min(1,2-fl.x*2);text((fl.d>0?"+":"")+fl.d,X+PWD-14,Y+100-fl.x*30,f(40,"bold"),fl.d>0?C.green:C.red,"right");ctx.globalAlpha=1;}
@@ -845,31 +848,31 @@ function panel(p,side,seg,v,st,env){
   if(sh!=null){const o=Math.sin(sh*Math.PI*6)*7*(1-sh);ctx.save();ctx.translate(-o,-1);back(lc.w,lc.h);ctx.restore();ctx.save();ctx.translate(o,1);back(lc.w,lc.h);ctx.restore();}
   else{ctx.translate(2,-2);back(lc.w,lc.h);ctx.translate(-2,2);back(lc.w,lc.h);}
   ctx.restore();
-  text("Mazzo",X+54,Y+193,f(19),C.dim);text(String(p.librarySize),X+PWD-14,Y+193,f(22,"bold"),C.text,"right");
-  text("Mano",X+54,Y+226,f(19),C.dim);text(String(p.handSize),X+PWD-14,Y+226,f(22,"bold"),C.text,"right");
+  text("Library",X+54,Y+193,f(19),C.dim);text(String(p.librarySize),X+PWD-14,Y+193,f(22,"bold"),C.text,"right");
+  text("Hand",X+54,Y+226,f(19),C.dim);text(String(p.handSize),X+PWD-14,Y+226,f(22,"bold"),C.text,"right");
   // contatori speciali
   let cx=X+12;const cy=Y+240;
-  for(const [k,n,c2] of [["Veleno",p.poisonCounters,"#9be06b"],["Energia",p.energyCounters,"#f0c870"],["Esperienza",p.experienceCounters,"#9ac6f0"],["Rad",p.radCounters,"#d6803a"]])if(n>0)cx+=chip(cx,cy,`${k} ${n}`,c2,14);
-  if(p.hasMonarch)cx+=chip(cx,cy,"Monarca",C.gold,14);if(p.hasInitiative)cx+=chip(cx,cy,"Iniziativa",C.gold,14);
+  for(const [k,n,c2] of [["Poison",p.poisonCounters,"#9be06b"],["Energy",p.energyCounters,"#f0c870"],["Experience",p.experienceCounters,"#9ac6f0"],["Rad",p.radCounters,"#d6803a"]])if(n>0)cx+=chip(cx,cy,`${k} ${n}`,c2,14);
+  if(p.hasMonarch)cx+=chip(cx,cy,"Monarch",C.gold,14);if(p.hasInitiative)cx+=chip(cx,cy,"Initiative",C.gold,14);
   // cimitero
   const g1=gyC(side),gy=p.graveyard||[],e1=exC(side);
   if(!gy.length){ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle=C.line;ctx.lineWidth=1.5;rr(g1.cx-g1.w/2,g1.cy-g1.h/2,g1.w,g1.h,6);ctx.stroke();ctx.restore();}
-  text(`Cimitero ${gy.length}`,g1.cx,Y+411,f(16),C.dim,"center");
+  text(`Graveyard ${gy.length}`,g1.cx,Y+411,f(16),C.dim,"center");
   const ne=(p.exile||[]).length;
   ctx.save();ctx.setLineDash([4,4]);ctx.strokeStyle=ne?"#8a6ad0":C.line;ctx.lineWidth=1.5;rr(e1.cx-e1.w/2,e1.cy-e1.h/2,e1.w,e1.h,6);ctx.stroke();ctx.restore();
   if(ne)text(String(ne),e1.cx,e1.cy+10,f(34,"bold"),"#b79af0","center");
-  text(`Esilio ${ne}`,e1.cx,Y+411,f(16),ne?"#b79af0":C.dim,"center");
+  text(`Exile ${ne}`,e1.cx,Y+411,f(16),ne?"#b79af0":C.dim,"center");
   // mana in pila
   const mp=Object.entries(p.manaPool||{}).filter(([k,n])=>typeof n==="number"&&n>0);let mx=X+14;
   mp.forEach(([k,n])=>{const c2=MANACOL[k[0].toUpperCase()]||"#cfcfcf";ctx.beginPath();ctx.arc(mx+12,Y+435,12,0,7);ctx.fillStyle=c2;ctx.fill();text(k[0].toUpperCase(),mx+12,Y+436,f(14,"bold"),"#111","center","middle");if(n>1)text("x"+n,mx+28,Y+440,f(14,"bold"),C.text);mx+=n>1?58:34;});
   // priorita'
   if(st.priorityPlayerId===p.id){ctx.fillStyle=C.gold;ctx.beginPath();ctx.arc(X+PWD-20,Y+28,7,0,7);ctx.fill();
-    text("In attesa:",X+14,Y+462,f(14),C.dim);text(clip(`${p.name} sta decidendo`,PWD-20,f(14,"bold")),X+14,Y+479,f(14,"bold"),C.gold);}
+    text("Waiting:",X+14,Y+462,f(14),C.dim);text(clip(`${p.name} is deciding`,PWD-20,f(14,"bold")),X+14,Y+479,f(14,"bold"),C.gold);}
 }
 function phasePanel(st,yTop,yBot){
   rr(RX,yTop,RW,yBot-yTop,14);ctx.fillStyle=C.panel2;ctx.fill();ctx.strokeStyle=C.line;ctx.lineWidth=1.5;ctx.stroke();
   const ap_=st.players.find(p=>p.id===st.activePlayerId);
-  text(`Turno ${st.turnNumber}`,RX+14,yTop+38,f(30,"bold"),C.text);
+  text(`Turn ${st.turnNumber}`,RX+14,yTop+38,f(30,"bold"),C.text);
   text(clip(ap_?ap_.name:"",RW-28,f(18)),RX+14,yTop+64,f(18),C.gold);
   const cur=phaseKey(st),ci=PHASES.findIndex(x=>x[0]===cur),y0=yTop+84,rh=Math.min(56,(yBot-y0-10)/PHASES.length);
   ctx.strokeStyle=C.line;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(RX+26,y0+rh/2);ctx.lineTo(RX+26,y0+rh*(PHASES.length-1)+rh/2);ctx.stroke();
@@ -877,15 +880,15 @@ function phasePanel(st,yTop,yBot){
     const y=y0+i*rh,on=k===cur;
     if(on){rr(RX+8,y+2,RW-16,rh-4,8);ctx.fillStyle="#d4a84a";ctx.fill();}
     ctx.beginPath();ctx.arc(RX+26,y+rh/2,on?6:4,0,7);ctx.fillStyle=on?"#14100b":i<ci?C.gold:C.line;ctx.fill();
-    text(lab,RX+44,y+rh/2+6,f(17,on?"bold":""),on?"#14100b":i<ci?C.text:C.dim);
+    text(lab,RX+44,y+rh/2+6,f(lab.length>16?15:17,on?"bold":""),on?"#14100b":i<ci?C.text:C.dim);
   });
 }
 function matchCard(seg,st,yTop,yBot){
   rr(RX,yTop,RW,yBot-yTop,14);ctx.fillStyle=C.panel;ctx.fill();ctx.strokeStyle=C.line;ctx.lineWidth=1.5;ctx.stroke();
   const ms=st.matchScore||{},w=ms.winsBySeat||[0,0],ps=st.players;
-  text(`Partita ${ms.gameNumber||seg.gi+1} di ${ms.gamesPerMatch||S.games.length}`,RX+14,yTop+34,f(22,"bold"),C.gold);
+  text(`Game ${ms.gameNumber||seg.gi+1} of ${ms.gamesPerMatch||S.games.length}`,RX+14,yTop+34,f(22,"bold"),C.gold);
   ps.slice(0,2).forEach((p,k)=>{text(clip(p.name,RW-70,f(17)),RX+14,yTop+68+k*34,f(17),C.text);text(String(w[k]||0),RX+RW-16,yTop+70+k*34,f(30,"bold"),C.gold,"right");});
-  text("Punteggio match",RX+14,yBot-12,f(13),C.dim);
+  text("Match score",RX+14,yBot-12,f(13),C.dim);
 }
 function logPanel(seg,v,yTop,yBot){
   rr(RX,yTop,RW,yBot-yTop,14);ctx.fillStyle=C.panel;ctx.fill();ctx.strokeStyle=C.line;ctx.lineWidth=1.5;ctx.stroke();
@@ -954,9 +957,9 @@ function overlays(seg,v,st,fr,env,L){
     for(let k=0;k<80;k++){const x0=BX0+hsh(k)*(BX1-BX0),vy=140+hsh(k+7)*220,y=((age/1000)*vy-40-hsh(k+3)*400),rot=age/400*(1+hsh(k+5))+k;
       if(y<-30||y>1010)continue;ctx.save();ctx.translate(x0+Math.sin(age/500+k)*30,y);ctx.rotate(rot);ctx.fillStyle=["#d4a84a","#e5533d","#4aa3e8","#7ed07a","#f3e9b0"][k%5];ctx.globalAlpha=Math.min(1,a*2);ctx.fillRect(-6,-3,12,6);ctx.restore();}
     const w=o.winner;ctx.globalAlpha=a;ctx.translate(BCX,STK.cy);const s=.8+.2*ease(age/400);ctx.scale(s,s);
-    const nm=pname(w),t1=`Vince ${nm}`;ctx.font=`bold 84px ${SERIF}`;const bw=Math.max(760,ctx.measureText(t1).width+120);
+    const nm=pname(w),t1=`${nm} wins`;ctx.font=`bold 84px ${SERIF}`;const bw=Math.max(760,ctx.measureText(t1).width+120);
     rr(-bw/2,-100,bw,200,20);ctx.fillStyle="#120d08f0";ctx.fill();ctx.lineWidth=4;ctx.strokeStyle=C.gold;ctx.stroke();
-    text(t1,0,38,`bold 84px ${SERIF}`,C.gold,"center");text(`Partita ${seg.gi+1} di ${S.games.length}`,0,-58,f(26),C.dim,"center");ctx.restore();}
+    text(t1,0,38,`bold 84px ${SERIF}`,C.gold,"center");text(`Game ${seg.gi+1} of ${S.games.length}`,0,-58,f(26),C.dim,"center");ctx.restore();}
 }
 function envOf(seg,v){
   const fx=seg.fx,env={badge:new Map(),lunge:new Map(),glow:[],shuffle:{}};
@@ -978,7 +981,7 @@ function drawPlay(fr){
   const me=st.players.find(p=>+p.id===S.seat)||st.players[1],op=st.players.find(p=>p!==me);
   panel(op,"top",seg,v,st,env);panel(me,"me",seg,v,st,env);
   // mano avversario: conteggio
-  const oh=op.handSize;if(oh>0){const H_=HAND.top,step=oh>1?Math.min(H_.w*1.12,(1100-H_.w)/(oh-1)):0;text(`Mano ${oh}`,BCX+step*(oh-1)/2+H_.w/2+14,H_.y+7,f(20,"bold"),C.dim);}
+  const oh=op.handSize;if(oh>0){const H_=HAND.top,step=oh>1?Math.min(H_.w*1.12,(1100-H_.w)/(oh-1)):0;text(`Hand ${oh}`,BCX+step*(oh-1)/2+H_.w/2+14,H_.y+7,f(20,"bold"),C.dim);}
   const items=[];
   for(const tr of seg.tracks.values()){
     const p=evalTrack(tr,v);if(!p||p.a<.02)continue;const e=L.get(tr.id);
@@ -1007,7 +1010,7 @@ function drawPlay(fr){
   if(sa>0){ctx.save();ctx.globalAlpha=.42*sa;ctx.fillStyle="#000";rr(BX0,72,BX1-BX0,794,12);ctx.fill();ctx.restore();}
   for(const it of stI)drawEntry(it,st,env);
   for(const it of stI){const {p,e}=it;if(!e||e.zone!=="stack"||p.a<.5||p.k==="counter")continue;
-    const pn=(st.players.find(q=>q.id===e.ctl)||{}).name||"",lab=e.kind==="ab"?`${e.card.isTrigger?"Innesco":"Abilità"} di ${pn}`:`${pn} lancia`;
+    const pn=(st.players.find(q=>q.id===e.ctl)||{}).name||"",lab=e.kind==="ab"?`${e.card.isTrigger?"Trigger":"Ability"} of ${pn}`:`${pn} casts`;
     ctx.save();ctx.globalAlpha=Math.min(1,p.a);ctx.font=f(24,"bold");const tw=ctx.measureText(lab).width+30,yy=p.cy+p.h/2+34;
     rr(p.cx-tw/2,yy-22,tw,38,19);ctx.fillStyle="#0c0805f0";ctx.fill();ctx.strokeStyle=C.gold;ctx.lineWidth=1.5;ctx.stroke();text(lab,p.cx,yy+5,f(24,"bold"),C.gold,"center");ctx.restore();
     // frecce verso i bersagli
@@ -1027,21 +1030,21 @@ function banner(lines,fade){
 }
 function drawTitle(fr){
   const h=S.header,l=fr.local,a=ease(l/900)*Math.min(1,(fr.seg.dur-l)/500),ps=h.players||[];
-  let d="";try{d=new Date(h.recordedAt).toLocaleDateString("it-IT",{day:"numeric",month:"long",year:"numeric"});}catch(e){}
-  banner([["ENDSTEP.CC",330,f(34,"bold"),C.gold],[ps[0]?.name||"",520,`bold 88px ${SERIF}`,C.text],["contro",610,f(34),C.dim],[ps[1]?.name||"",720,`bold 88px ${SERIF}`,C.text],
-    [`${h.formatId||""} · al meglio delle ${S.games.length>1?3:1}${d?" · "+d:""}`,830,f(34),C.gold],
-    [`Registrata da ${(ps.find(p=>p.seat===h.seat)||{}).name||""}`,880,f(22),C.dim]],a);
+  let d="";try{d=new Date(h.recordedAt).toLocaleDateString("en-US",{day:"numeric",month:"long",year:"numeric"});}catch(e){}
+  banner([["ENDSTEP.CC",330,f(34,"bold"),C.gold],[ps[0]?.name||"",520,`bold 88px ${SERIF}`,C.text],["vs",610,f(34),C.dim],[ps[1]?.name||"",720,`bold 88px ${SERIF}`,C.text],
+    [`${h.formatId||""} · best of ${S.games.length>1?3:1}${d?" · "+d:""}`,830,f(34),C.gold],
+    [`Recorded by ${(ps.find(p=>p.seat===h.seat)||{}).name||""}`,880,f(22),C.dim]],a);
   ctx.globalAlpha=a;ctx.fillStyle=C.gold;const w=ease(l/1400)*700;ctx.fillRect(W/2-w/2,365,w,3);ctx.globalAlpha=1;
 }
 function drawResult(fr){
-  const s=fr.seg,ps=S.header.players||[],nm=q=>(ps.find(p=>p.seat===q)||{}).name||"Giocatore "+q;
+  const s=fr.seg,ps=S.header.players||[],nm=q=>(ps.find(p=>p.seat===q)||{}).name||"Player "+q;
   const a=ease(fr.local/600)*Math.min(1,(s.dur-fr.local)/400),rec=S.header.seat;
-  const why=s.reason==="concede"?"per abbandono":"";
-  const L=[[`Partita ${s.gi+1} di ${S.games.length}`,300,f(36),C.dim],[`Vince ${nm(s.winner)}`,430,`bold 84px ${SERIF}`,C.gold],
+  const why=s.reason==="concede"?"by concession":"";
+  const L=[[`Game ${s.gi+1} of ${S.games.length}`,300,f(36),C.dim],[`${nm(s.winner)} wins`,430,`bold 84px ${SERIF}`,C.gold],
     [why,490,f(28),C.dim],[`${nm(0)}  ${s.score[0]} – ${s.score[1]}  ${nm(1)}`,620,f(44),C.text]];
   if(s.last){const w=s.score[0]>s.score[1]?0:s.score[1]>s.score[0]?1:-1;
-    L[0][0]="Match concluso";L[1][0]=w<0?"Pareggio":`${nm(w)} vince il match`;
-    L.push([w===rec?"Vittoria per chi ha registrato":w<0?"":"Sconfitta per chi ha registrato",720,f(30),C.dim]);}
+    L[0][0]="Match complete";L[1][0]=w<0?"Draw":`${nm(w)} wins the match`;
+    L.push([w===rec?"Victory for the recording player":w<0?"":"Defeat for the recording player",720,f(30),C.dim]);}
   banner(L,a);
 }
 function renderAt(ms,noskip){
@@ -1179,36 +1182,107 @@ $("go").onclick=async()=>{
   const mimes=[["video/mp4;codecs=avc1","mp4","MP4 (H.264)"],["video/webm;codecs=vp9,opus","webm","WebM (VP9)"],["video/webm","webm","WebM"]];
   const pick=mimes.find(m=>window.MediaRecorder&&MediaRecorder.isTypeSupported(m[0]))||mimes[2];
   $("rsfmt").textContent=pick[2];
-  let rec,stream,parts,size,t0,timer;
+  // opzioni persistenti
+  const LK="es_rec_opts",O={rsauto:[1,"checkbox"],rsidle:[1,"checkbox"],rsidlen:[20,"value"],rscut:[1,"checkbox"],rscutn:[3,"value"]};
+  let saved={};try{saved=JSON.parse(localStorage.getItem(LK)||"{}")||{};}catch(e){}
+  for(const k in O){const el=$(k);if(!el)continue;const v=k in saved?saved[k]:O[k][0];if(O[k][1]==="checkbox")el.checked=!!v;else el.value=v;
+    el.addEventListener("change",()=>{const o={};for(const j in O){const e=$(j);o[j]=O[j][1]==="checkbox"?e.checked:+e.value;}try{localStorage.setItem(LK,JSON.stringify(o));}catch(e){}});}
+  const num=(id,d)=>{const v=+$(id).value;return v>0?v:d;};
+  // rilevamento cambiamenti (stessa logica in worker e fallback)
+  function diffCore(W,H){let prev=null;
+    return {push(rgba){const g=new Uint8Array(W*H);for(let i=0,j=0;i<g.length;i++,j+=4)g[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;
+      let frac=0;if(prev){let n=0;for(let i=0;i<g.length;i++){const d=g[i]-prev[i];if(d>12||d<-12)n++;}frac=n/g.length;}
+      prev=g;return frac;}};}
+  const workerSrc=`const diffCore=${diffCore.toString()};
+  const W=96,H=54,oc=new OffscreenCanvas(W,H),cx=oc.getContext("2d",{willReadFrequently:true}),dc=diffCore(W,H);let last=-1e12;
+  onmessage=async e=>{try{const rd=e.data.readable.getReader();
+    for(;;){const r=await rd.read();if(r.done)break;const f=r.value;
+      try{const ts=f.timestamp;if(ts-last>=250000||ts<last){last=ts;cx.drawImage(f,0,0,W,H);postMessage({frac:dc.push(cx.getImageData(0,0,W,H).data)});}}catch(err){postMessage({err:String(err)});}
+      finally{f.close();}}
+    postMessage({done:1});}catch(err){postMessage({err:String(err)});}};postMessage({ready:1});`;
+  const CH=0.002;
+  let rec,stream,ctrack,parts,size,det,watch,tick,st,tStart,tLast,tPauseAt,pausedTot,cuts,mode,done;
   const msg=t=>$("rsmsg").textContent=t,mb=()=>(size/1048576).toFixed(1);
-  const tick=()=>{const s=Math.floor((performance.now()-t0)/1000);msg(`Registro... ${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")} - ${mb()} MB`);};
+  const mmss=s=>{s=Math.max(0,Math.floor(s));return String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0");};
+  const recDur=()=>st==="wait"?0:((st==="paused"?tPauseAt:performance.now())-tStart-pausedTot)/1000;
+  const status=()=>{
+    if(st==="wait")return msg("In attesa che il replay parta... ("+mode+")");
+    const lab=st==="paused"?"Pausa tagliata":"Registro";
+    msg(`${lab} - registrato ${mmss(recDur())} - pause tagliate: ${cuts.n} (${mmss(cuts.t+(st==="paused"?(performance.now()-tPauseAt)/1000:0))} risparmiati) - ${mb()} MB - ${mode}`);};
+  function startDetector(track){
+    ctrack=track.clone();mode="analisi in secondo piano (worker)";
+    const onFrac=f=>{if(done)return;if(f>CH)tLast=performance.now();onSample(f>CH);};
+    const fallback=why=>{
+      mode="analisi sul thread principale (rallenta a ~1 Hz in secondo piano)";
+      const v=document.createElement("video");v.muted=true;v.playsInline=true;v.srcObject=new MediaStream([ctrack]);v.play().catch(()=>{});
+      const c=document.createElement("canvas");c.width=96;c.height=54;const cx=c.getContext("2d",{willReadFrequently:true}),dc=diffCore(96,54);
+      det={stop(){clearInterval(this.iv);v.srcObject=null;}};
+      det.iv=setInterval(()=>{if(v.readyState<2)return;try{cx.drawImage(v,0,0,96,54);onFrac(dc.push(cx.getImageData(0,0,96,54).data));}catch(e){}},250);
+    };
+    try{
+      if(!window.MediaStreamTrackProcessor||!window.OffscreenCanvas||!window.Worker)throw 0;
+      const proc=new MediaStreamTrackProcessor({track:ctrack}),url=URL.createObjectURL(new Blob([workerSrc],{type:"text/javascript"})),w=new Worker(url);
+      URL.revokeObjectURL(url);
+      w.onmessage=e=>{if(e.data.frac!==undefined)onFrac(e.data.frac);else if(e.data.err&&det&&det.w===w){det.stop();fallback();}};
+      w.onerror=()=>{if(det&&det.w===w){det.stop();fallback();}};
+      det={w,stop(){w.terminate();}};w.postMessage({readable:proc.readable},[proc.readable]);
+    }catch(e){fallback();}
+    window.esRecMode=mode;
+  }
+  function startRec(){
+    if(rec||done)return;
+    rec=new MediaRecorder(stream,{mimeType:pick[0],videoBitsPerSecond:+$("rsq").value*1e6});
+    rec.ondataavailable=e=>{if(e.data.size){parts.push(e.data);size+=e.data.size;}};
+    rec.onstop=finish;rec.start(1000);
+    st="rec";tStart=performance.now();tLast=tStart;pausedTot=0;status();
+  }
+  function onSample(changed){
+    if(done)return;
+    if(st==="wait"){if(changed)startRec();return;}
+    if(st==="paused"&&changed){const d=performance.now()-tPauseAt;pausedTot+=d;cuts.t+=d/1000;try{rec.resume();}catch(e){}st="rec";}
+    evaluate();
+  }
+  function evaluate(){
+    if(done||st==="wait"||!rec)return;
+    const still=(performance.now()-tLast)/1000;
+    if(st==="rec"&&$("rscut").checked&&still>=num("rscutn",3)&&rec.state==="recording"){try{rec.pause();}catch(e){}tPauseAt=performance.now();cuts.n++;st="paused";}
+    if($("rsidle").checked&&still>=num("rsidlen",20)){stopRec();}
+  }
+  function stopRec(){if(rec&&rec.state!=="inactive")rec.stop();else if(!rec)finish();}
   $("rsgo").onclick=async()=>{
     const [w,h]=$("rsres").value.split("x").map(Number),fps=+$("rsfps").value;
     const video={frameRate:{ideal:fps},displaySurface:"browser"};if(w){video.width={ideal:w};video.height={ideal:h};}
     try{
       try{stream=await navigator.mediaDevices.getDisplayMedia({video,audio:true,preferCurrentTab:false,selfBrowserSurface:"exclude",surfaceSwitching:"include",systemAudio:"exclude"});}
       catch(e){if(e&&e.name==="NotAllowedError")throw e;stream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});}
-      parts=[];size=0;
-      rec=new MediaRecorder(stream,{mimeType:pick[0],videoBitsPerSecond:+$("rsq").value*1e6});
-      rec.ondataavailable=e=>{if(e.data.size){parts.push(e.data);size+=e.data.size;}};
-      rec.onstop=finish;
-      stream.getVideoTracks()[0].addEventListener("ended",()=>rec&&rec.state!=="inactive"&&rec.stop());
+      parts=[];size=0;rec=null;done=false;cuts={n:0,t:0};pausedTot=0;st="wait";tLast=performance.now();
+      const vt=stream.getVideoTracks()[0];
+      vt.addEventListener("ended",()=>stopRec());
       $("rsprev").srcObject=stream;$("rsprev").hidden=false;$("rsout").hidden=false;$("rsvid").hidden=true;$("rssave").hidden=$("rsdl").hidden=true;
-      rec.start(1000);t0=performance.now();timer=setInterval(tick,500);tick();
+      startDetector(vt);
       $("rsgo").disabled=true;$("rsstop").disabled=false;
+      if(!$("rsauto").checked)startRec();
+      watch=setInterval(()=>{evaluate();status();},500);status();
     }catch(e){msg("Registrazione non avviata: "+(e&&e.message||e));}
   };
-  $("rsstop").onclick=()=>rec&&rec.state!=="inactive"&&rec.stop();
+  $("rsstop").onclick=()=>stopRec();
   async function finish(){
-    clearInterval(timer);stream.getTracks().forEach(t=>t.stop());$("rsprev").srcObject=null;$("rsprev").hidden=true;
+    if(done)return;done=true;
+    const wasWait=!rec,fin={n:cuts.n,t:cuts.t+(st==="paused"?(performance.now()-tPauseAt)/1000:0)},dur=rec?((st==="paused"?tPauseAt:performance.now())-tStart-pausedTot)/1000:0;
+    clearInterval(watch);if(det)det.stop();det=null;
+    try{ctrack.stop();}catch(e){}
+    stream.getTracks().forEach(t=>t.stop());$("rsprev").srcObject=null;$("rsprev").hidden=true;
+    st="stopped";rec=null;
     $("rsgo").disabled=false;$("rsstop").disabled=true;
+    if(wasWait||!parts.length){msg("Fermato: nessuna registrazione (il replay non è partito).");return;}
     const blob=new Blob(parts,{type:pick[0].split(";")[0]});window.ES&&(ES.lastRec=blob);
     const d=new Date(),p=n=>String(n).padStart(2,"0"),name=`endstep-registrazione-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.${pick[1]}`;
     const url=URL.createObjectURL(blob);$("rsvid").src=url;$("rsvid").hidden=false;
+    const fm=`Fermato - registrato ${mmss(dur)} - pause tagliate: ${fin.n} (${mmss(fin.t)} risparmiati) - ${(blob.size/1048576).toFixed(1)} MB`;
+    msg(fm);window.ES&&(ES.recStats={dur,cuts:fin.n,saved:fin.t,size:blob.size});
     const dl=await getDownloads(),sv=$("rssave"),a=$("rsdl");
     sv.hidden=!dl;a.hidden=!!dl;a.href=url;a.download=name;a.textContent=`Scarica ${name} (${(blob.size/1048576).toFixed(1)} MB)`;
-    sv.onclick=async()=>{try{await dl.save({filename:name,data:blob});msg("Video salvato.");}catch(e){msg("Salvataggio non riuscito: "+(e&&e.message||e));}};
-    msg(`Fatto: ${(blob.size/1048576).toFixed(1)} MB`);
+    sv.onclick=async()=>{try{await dl.save({filename:name,data:blob});msg("Video salvato. "+fm);}catch(e){msg("Salvataggio non riuscito: "+(e&&e.message||e));}};
   }
 })();
 
